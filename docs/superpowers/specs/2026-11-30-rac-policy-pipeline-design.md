@@ -1,8 +1,9 @@
 # Rubrik Agent Cloud policy pipeline: design (sub-project 1)
 
 Date: 2026-11-30
-Status: draft v2, awaiting review (v2 adds drift handling on apply, the baseline, and the apply-force workflow)
+Status: draft v3, awaiting review (v2 added drift handling on apply, the baseline, and the apply-force workflow. v3 adds the P0 changes from the threat model, except S3.)
 Source write-up: `initial-pass-writeup.md`
+Companions: [PRD](../../prd.md) (what and why), [threat model](../../threat-model.md) (adversarial review)
 
 ## 1. Purpose and intent
 
@@ -13,6 +14,7 @@ Build a working pipeline that manages Rubrik Agent Cloud custom policies as code
   - A custom policy written as a YAML file in a repo is deployed to the tenant by CI when the change merges.
   - A nightly check fails when the tenant no longer matches the repo.
   - A change made directly in the tenant is never overwritten silently. Overwriting it needs an explicit flag.
+  - A change that weakens a policy, and any edit to a rule, is called out in the plan so a reviewer cannot miss it.
   - A generated file records every policy in the tenant, including its ID, status, and enforcement, so a later pipeline can read it.
   - A reader can follow the code and docs end to end without prior Rubrik knowledge.
 - **Assumptions (confirmed during brainstorming).** Python. A dedicated non-production tenant to build against. GitHub Actions as the sample CI. Policies flow from the repo to Rubrik, never the other way.
@@ -55,6 +57,9 @@ Each item gets its own spec, plan, and implementation.
 | Safety | Starter template is INACTIVE and MONITOR. Plans flag risky changes. Deletes need an explicit flag. |
 | Deleting | The repo deletes only policies it manages. Everything else is reported as unmanaged and never touched. |
 | Drift on apply | `apply` skips any managed policy whose tenant state changed since the pipeline last applied it, lists it with its diff, and exits 1. `--overwrite-drift` forces it. |
+| Plan flags | Both directions. WEAKENING and ESCALATION are flagged, and any rule edit is flagged as RULE CHANGED with the full before and after. |
+| Input hygiene | `--env` is validated before it becomes a path. YAML is read with `safe_load` and a size cap. No workflow input is free text. |
+| Secret handling | One output function scrubs secrets. Request and response bodies are never logged. A test forces every error path with a fake secret. |
 | Built-ins | Visible in the snapshot, not deployed. |
 | Scope references | Agent and tool names in the repo, resolved to IDs at deploy time. |
 | Auth | One service account per environment. Credentials in CI secrets. The repo names the secrets and never holds values. |
@@ -144,6 +149,7 @@ metadata:                    # repo only, never sent to Rubrik
 Validation:
 
 - Every model uses `extra="forbid"`, so a typo such as `enforcment:` fails the load.
+- Every YAML file is read with `yaml.safe_load` and nothing else, so a file cannot construct objects. A file over its size cap is rejected before it is parsed. The caps are 512 KiB for `policy.yaml`, 16 KiB for an environment file, and 32 MiB for the snapshot. The caps are safety bounds, not exact fits. The documented text limits (name, description, and the rule fields) total about 106,000 characters, or about 425 KB at four bytes each, which fits under the `policy.yaml` cap. Scope names and metadata have no documented length limit, so a policy near those limits could exceed it, and the error says which cap was hit.
 - Keys are lowercase letters, digits, and hyphens. The folder name is the key and `policy.yaml` does not repeat it.
 - Enum values are the API's own, so the file reads against the API reference. File fields are snake_case, and the mapping to the API's camelCase lives in one function in `normalize.py`.
 - Scope uses names. Scope target IDs are UUIDs for agents and strings for tools.
@@ -172,6 +178,7 @@ policies:
 - The read side returns scope as IDs only. Capture turns IDs back into names using the `ids` filter on `agentCloudAgents` and `agentCloudTools`, so the file is readable in review. If an ID resolves to no name, the ID is kept and the name is null. Scope is compared by ID.
 - Output is deterministic: records sorted by key, then ID, with stable field order, so diffs stay small.
 - `tenant` must match the environment's tenant. Otherwise every command exits 2.
+- The snapshot decides which policies the pipeline may modify or delete, so it is a trust anchor. No code checks a record against the tenant beyond the comparisons in section 9. Protection against a hand-edited snapshot is review: CODEOWNERS covers `state/` (section 12), and the snapshot bot's commit is the only unreviewed write. The threat model records this as accepted (T3).
 - If the snapshot is lost, managed policies appear unmanaged and nothing is deleted. Adoption by name rebuilds the keys on the next apply. With no baselines left, any adopted policy whose settings differ from its file needs `--overwrite-drift`.
 - `capture` on an existing snapshot preserves keys and baselines. It refreshes `policy` on every record and adds unmanaged records. It never changes a `baseline`, so running capture cannot hide drift.
 
@@ -209,14 +216,14 @@ Not used: `agentCloudPolicy`, `agentCloudPolicyPacks`, `allAgentCloudPolicyDraft
 
 ## 8. Commands
 
-All commands take `--env <name>` and read `environments/<name>.yaml` and `state/<name>.snapshot.yaml`.
+All commands take `--env <name>` and read `environments/<name>.yaml` and `state/<name>.snapshot.yaml`. The name is used to build those paths, so it must match `^[a-z0-9][a-z0-9-]*$` and the environment file must exist. Anything else exits 2 before any file is read.
 
 - **`capture`** reads the tenant and writes the snapshot. It is the manual first-run step.
 - **`plan`** loads the files, reads live state, and prints the plan. It never writes.
 - **`apply`** runs the plan. It prints the plan first and asks for confirmation unless `--yes` is passed. Deletes need `--allow-delete`. Overwriting a tenant-side change needs `--overwrite-drift` (section 9).
 - **`check`** is `plan` that exits non-zero when there is a difference. It shares all its code with `plan`.
 
-Exit codes: 0 success. 1 differences found by `check`, a failed item in `apply`, or a policy `apply` skipped (a delete without `--allow-delete`, or drift without `--overwrite-drift`). 2 invalid files, name resolution failure, unknown category, snapshot or tenant mismatch, or an auth error.
+Exit codes: 0 success. 1 differences found by `check`, a failed item in `apply`, or a policy `apply` skipped (a delete without `--allow-delete`, or drift without `--overwrite-drift`). 2 invalid files, an invalid `--env`, name resolution failure, unknown category, snapshot or tenant mismatch, or an auth error.
 
 ## 9. Planning
 
@@ -240,14 +247,36 @@ Exit codes: 0 success. 1 differences found by `check`, a failed item in `apply`,
 | delete | Key is in the snapshot and its file is gone. Requires `--allow-delete`. If the policy is already gone from the tenant, the record is dropped from the snapshot and nothing is sent. |
 | unmanaged | A tenant policy with no key and no file. Reported, never touched, and never counted as drift. |
 
-### Risk flags
+### Flags
 
-Printed on their own lines so a reviewer cannot miss them:
+Flags make sure a person reads the changes that matter. They are printed in the plan and never change an exit code. Each flag is on its own line and names the policy and the field. A change can carry several flags.
 
-- INACTIVE to ACTIVE.
-- Any move to BLOCK or either ASK type. Creating a policy that is ACTIVE and blocking gets the same flag.
+Flags compare the live policy to the file, which is what apply would change. For a recreate there is no live policy, so the baseline is compared to the file instead. Create has nothing to compare, so only the ESCALATION rule for a new blocking policy applies.
+
+The plan prints the groups in this order, so the changes that remove protection come first.
+
+**WEAKENING** lowers protection. A policy that stops protecting is the quiet failure, because nothing breaks.
+
+- `status` ACTIVE to INACTIVE.
+- `enforcement` moves down this rank: BLOCK, then ASK_FALLBACK_TO_BLOCK, then ASK_FALLBACK_TO_MONITOR, then MONITOR.
+- A surface removed from `monitored_surfaces` or `enforced_surfaces`.
+- `severity` lowered.
+- A category removed.
+- Scope narrowing: an ONLY list that shrinks, an ALL_EXCEPT list that grows, or a dimension that covered everything gaining a list.
+- **DELETE.** The plan states that delete archives the policy, dismisses its alerts, and that no restore is documented.
+
+**RULE CHANGED** is any change to `rule.instructions`, `definitions`, `safe`, `violates`, or `examples`. The pipeline cannot judge whether a rule still does its job, so it prints each changed field in full, before and after. A create or an adopt prints the full rule. A rule can be emptied of meaning while every enum stays the same, which is why this flag does not depend on any other field.
+
+**ESCALATION** can block or interrupt agents. A reviewer reads these to avoid an outage.
+
+- `status` INACTIVE to ACTIVE.
+- `enforcement` moves up the rank above. Creating a policy that is ACTIVE with BLOCK or either ASK type gets the same flag.
 - Scope widening: an ONLY list that grows, an ALL_EXCEPT list that shrinks, or a dimension removed.
-- Delete. The plan states that delete archives the policy, dismisses its alerts, and that no restore is documented.
+
+Two details:
+
+- The enforcement rank is the pipeline's own ordering, used only for flagging. The ASK types sit between MONITOR and BLOCK because they interrupt a person's action but can fall back. An ASK type that falls back to monitor is the weaker of the two.
+- A scope change that cannot be classified carries both WEAKENING and ESCALATION. That means a switch between ONLY and ALL_EXCEPT, or a list that both gains and loses IDs. Comparing the covered sets would mean listing every agent, so the pipeline flags both and lets a person decide.
 
 ### Drift
 
@@ -276,7 +305,7 @@ Delete is gated by `--allow-delete` alone. The plan prints any tenant-side chang
 - The snapshot is rewritten after every batch. Policies saved by a partially failed create are recorded, and the error output names them. A successful create, update, or adopt sets `baseline` to the state just written. A managed policy whose file already equals live gets its baseline refreshed with no API call.
 - A failed item does not stop the run. `apply` finishes everything it can, prints each failure with `errorType` and `errorMessage`, and exits 1.
 - Without `--allow-delete`, pending deletes are listed as skipped and the run exits 1.
-- The token is held in memory only. Error output is scrubbed of the `Authorization` header and secret values.
+- The token is held in memory only. Every line the CLI prints goes through one function that replaces the client secret, the access token, and the `Authorization` header value with `***`. The client never logs request or response bodies, and the `httpx` and `httpcore` loggers are pinned at WARNING. Under GitHub Actions the CLI also prints `::add-mask::` for the access token, because GitHub masks stored secrets but cannot know about a token created at run time.
 
 ## 11. Configuration
 
@@ -300,17 +329,29 @@ client_secret_env: RAC_DEV_CLIENT_SECRET
 | apply-force | manual dispatch | `apply --env dev --yes` with optional `--allow-delete` and `--overwrite-drift`, chosen by checkbox inputs | yes |
 | check | nightly schedule | `check --env dev` | no |
 
-- **Apply runs on every merge**, under a per-environment `concurrency` group, using a GitHub environment so production can later require a reviewer. The apply-force workflow joins the same group, so two writes never run at once.
+- **Apply runs on every merge**, under a per-environment `concurrency` group, in the `dev-apply` GitHub environment (see Input handling below). The apply-force workflow joins the same group, so two writes never run at once. Production would get its own environments and can require a reviewer on every apply.
 - **The merge-triggered apply never passes `--allow-delete` or `--overwrite-drift`.** If a file was removed, or a managed policy was changed in the tenant, apply does the rest, lists what it skipped, and exits 1. The run stays red until someone either runs apply-force with the matching checkbox or edits the repo so it agrees with the tenant.
 - **Both write workflows commit the snapshot** (apply and apply-force), and they do so even when the command fails (`if: always()`), so partial progress is never lost. The commit step runs `git pull --rebase` before pushing, because main may have moved during the run. Commits made with `GITHUB_TOKEN` do not trigger workflows, and the message also carries `[skip ci]`. The workflows need `contents: write`, and a branch-protection bypass for the bot if main is protected.
 - **Plan and check use read-only credentials.** A pull request that edits `src/` runs with these secrets, so they must never be write-capable. The workflows map a read-only service account's secrets into the same variable names. Pull requests from forks get no secrets, so plan does not run for them.
 - **`capture`** is a manual bootstrap step and is not in a workflow.
 
+### Input handling and required GitHub settings
+
+- Workflow inputs are booleans only (`allow_delete` and `overwrite_drift`). The environment name is fixed inside each workflow file and is never an input. Any value that reaches a `run:` step goes through `env:`, and no step interpolates `${{ inputs.* }}` or other event data inside a script.
+- The merge-triggered apply and apply-force run as two GitHub environments, `dev-apply` and `dev-force`. Both hold the write credential and allow deployments only from `main`, so a workflow edited on a feature branch cannot read it. `dev-force` also requires an approving reviewer. Plan and check run in a third environment that holds only the read-only credential.
+- Branch protection on `main` requires a pull request and an approval from someone other than the last person to push. It allows no bypass except the snapshot bot.
+- `.github/CODEOWNERS` assigns an owner group to `policies/`, `state/`, `environments/`, `src/`, and `.github/`. The group is not named yet (PRD, open question 1). This must be settled before the first real policy lands.
+- Every Action is pinned to a full commit SHA. Python dependencies are locked with hashes and installed with `pip install --require-hashes`. Dependabot is on for both.
+- Secret scanning and push protection are on.
+- The exact settings and their behavior are confirmed against GitHub's current documentation when the workflows are written (section 14, item 10).
+
 ## 13. Testing
 
-- **`plan.py`** is table-driven and needs no tenant. It covers each action, each risk flag, scope widening in both directions, every row of the drift table, ambiguous adoption, an adopt that changes settings, a built-in name match, re-key, recreate, and a pending delete on a drifted policy.
+- **`plan.py`** is table-driven and needs no tenant. It covers each action, every WEAKENING, ESCALATION, and RULE CHANGED trigger, scope narrowing and widening, an unclassifiable scope change carrying both flags, flag ordering in the printed plan, every row of the drift table, ambiguous adoption, an adopt that changes settings, a built-in name match, re-key, recreate, and a pending delete on a drifted policy.
 - **Drift gate.** Tests assert that `apply` skips each drifted case and exits 1 without `--overwrite-drift`, applies it with the flag, that `capture` never changes a `baseline`, and that a successful apply sets the baseline to the state it wrote.
 - **Models.** Unknown fields, bad keys, missing required fields, and out-of-range lengths and list sizes are rejected.
+- **Parser and input hygiene.** A `policy.yaml` that uses a YAML tag to construct an object is rejected. A file over its size cap is rejected before parsing. `--env` values such as `../x`, `Dev`, an empty string, and a name with no environment file exit 2 without reading any file.
+- **Secret handling.** Run the CLI with a recognizable fake client secret and token, and force each failure path: a bad token request, a 401, a GraphQL `errors` array that echoes the secret, a timeout, and an unexpected exception. Assert that neither fake value appears in stdout, stderr, a captured exception, or the snapshot file. Assert that the `::add-mask::` line is printed under `GITHUB_ACTIONS=true` and not otherwise.
 - **Client.** `httpx.MockTransport` with recorded responses. Tests assert the exact variables sent: update carries only changed fields, scope is a full replacement, create and update use their different list shapes, and a partially failed create is parsed.
 - **Resolver.** Exact match with zero, one, and several hits, including names that differ only by case.
 - **Integration**, marked `integration` and skipped unless dev credentials are set. It creates a uniquely named throwaway policy, then runs plan, apply, and check, expecting exit 0. It then changes the policy directly through the API, expects `check` to report tenant drift and `apply` to skip it, and expects `apply --overwrite-drift` to restore it. Last, it deletes the policy with `--allow-delete`. Delete archives with no documented restore, so names are unique per run.
@@ -328,6 +369,8 @@ The API reference does not settle these. Each is confirmed during implementation
 6. **`enforcementTypeAvailability`.** The policy read type has this field. It may limit which enforcement types a policy accepts, and may affect plan validation.
 7. **Schema introspection.** Whether the endpoint allows introspection. If it does, a generated typed client becomes an option later.
 8. **Baseline comparison fields.** Which read-side fields change on their own (`lastUpdatedAt` is excluded already) and so must stay out of the drift comparison. Settled from two captures taken a few minutes apart with no changes in between.
+9. **Runner masking.** Whether GitHub consumes an `::add-mask::` line printed by the CLI without echoing it into the log. If the line is echoed, the masking is worse than none, and the CLI drops it.
+10. **GitHub settings.** The behavior of environment deployment-branch restrictions, required reviewers, `workflow_dispatch` on non-default branches, and a branch-protection bypass limited to one bot, in your organization's setup. The section 12 settings are written from my understanding of GitHub and were not checked against its current documentation.
 
 ## 15. Deliverables for the example role
 
@@ -336,3 +379,4 @@ The API reference does not settle these. Each is confirmed during implementation
 - `templates/policy.yaml`, a starter that is INACTIVE and MONITOR.
 - Two or three sample policies in `policies/`, all INACTIVE and MONITOR, so a first apply is safe.
 - `pytest` and `ruff` configured.
+- `.github/CODEOWNERS`, `.github/dependabot.yml`, and a hash-locked requirements file, so the security settings in section 12 are in the repo and not only in the GitHub UI.
