@@ -1,7 +1,7 @@
 # Rubrik Agent Cloud policy pipeline: design (sub-project 1)
 
 Date: 2026-11-30
-Status: draft, awaiting review
+Status: draft v2, awaiting review (v2 adds drift handling on apply, the baseline, and the apply-force workflow)
 Source write-up: `initial-pass-writeup.md`
 
 ## 1. Purpose and intent
@@ -12,6 +12,7 @@ Build a working pipeline that manages Rubrik Agent Cloud custom policies as code
 - **What success looks like.**
   - A custom policy written as a YAML file in a repo is deployed to the tenant by CI when the change merges.
   - A nightly check fails when the tenant no longer matches the repo.
+  - A change made directly in the tenant is never overwritten silently. Overwriting it needs an explicit flag.
   - A generated file records every policy in the tenant, including its ID, status, and enforcement, so a later pipeline can read it.
   - A reader can follow the code and docs end to end without prior Rubrik knowledge.
 - **Assumptions (confirmed during brainstorming).** Python. A dedicated non-production tenant to build against. GitHub Actions as the sample CI. Policies flow from the repo to Rubrik, never the other way.
@@ -39,7 +40,9 @@ Each item gets its own spec, plan, and implementation.
 - Built-in policy settings and pack add/remove from the repo. The snapshot records built-ins, but nothing deploys them. When wanted, this becomes a second, stripped-down file type (settings only, no rule) that reuses the shared settings schema. Each file therefore carries a `kind` field now. Only `custom` exists.
 - Testing a policy against sample cases, and reports. The data model carries the rule fields testing will need (section 5).
 - Drafting policies from documents (`allAgentCloudPolicyDrafts`).
+- `import`: writing a `policies/<key>/` folder from an existing tenant custom policy. Planned for a later release. Until then, an existing custom policy is brought under management by adding a file with the same name (adoption).
 - Production deployment. The sample targets one environment, and the structure supports more.
+- Publishing. The repo is private during the initial build and goes public afterward. The snapshot and fixtures carry tenant data and git history keeps every earlier version, so publication is a sanitized copy with fresh history, not a visibility change on this repo. The checklist is in the PRD.
 
 ## 3. Decisions
 
@@ -51,6 +54,7 @@ Each item gets its own spec, plan, and implementation.
 | Desired-state semantics | Declarative. A file states the final state, and apply sets exactly that. |
 | Safety | Starter template is INACTIVE and MONITOR. Plans flag risky changes. Deletes need an explicit flag. |
 | Deleting | The repo deletes only policies it manages. Everything else is reported as unmanaged and never touched. |
+| Drift on apply | `apply` skips any managed policy whose tenant state changed since the pipeline last applied it, lists it with its diff, and exits 1. `--overwrite-drift` forces it. |
 | Built-ins | Visible in the snapshot, not deployed. |
 | Scope references | Agent and tool names in the repo, resolved to IDs at deploy time. |
 | Auth | One service account per environment. Credentials in CI secrets. The repo names the secrets and never holds values. |
@@ -155,20 +159,21 @@ policies:
   - key: finance-agent-no-card-numbers     # present means repo-managed
     id: 3f2c9e1a-...
     source: CUSTOM
-    policy: { ...full normalized policy, including rule text and scope... }
+    policy: { ... }      # as last observed in the tenant, rule text and scope included
+    baseline: { ... }    # as the pipeline last applied or confirmed it
   - id: 9b1d7e42-...                       # no key means unmanaged
     source: BUILT_IN
     policy: { ... }
 ```
 
 - A record with a `key` is repo-managed. A record without one is unmanaged. Ownership and state share a record, so they cannot disagree.
-- The snapshot stores the full normalized policy, including rule text. Drift attribution (section 9) needs it.
+- `policy` is the full normalized policy as last observed, including rule text. `baseline` has the same shape and is the policy as the pipeline last applied or confirmed it. It exists only on managed records. Drift (section 9) means the live policy differs from its `baseline`. Fields the server sets itself, such as `lastUpdatedAt`, are excluded from every comparison.
 - Capture reads policies with `subscriptions: [ADDED]` (the API default), meaning policies in effect for the account. Each record carries `isAddedToAccount`. Built-ins from packs the account has not added are not recorded.
 - The read side returns scope as IDs only. Capture turns IDs back into names using the `ids` filter on `agentCloudAgents` and `agentCloudTools`, so the file is readable in review. If an ID resolves to no name, the ID is kept and the name is null. Scope is compared by ID.
 - Output is deterministic: records sorted by key, then ID, with stable field order, so diffs stay small.
 - `tenant` must match the environment's tenant. Otherwise every command exits 2.
-- If the snapshot is lost, managed policies appear unmanaged and nothing is deleted. Adoption by name rebuilds the keys on the next apply.
-- `capture` on an existing snapshot preserves existing keys. It refreshes state and adds unmanaged records.
+- If the snapshot is lost, managed policies appear unmanaged and nothing is deleted. Adoption by name rebuilds the keys on the next apply. With no baselines left, any adopted policy whose settings differ from its file needs `--overwrite-drift`.
+- `capture` on an existing snapshot preserves keys and baselines. It refreshes `policy` on every record and adds unmanaged records. It never changes a `baseline`, so running capture cannot hide drift.
 
 ## 7. Graph API usage
 
@@ -208,10 +213,10 @@ All commands take `--env <name>` and read `environments/<name>.yaml` and `state/
 
 - **`capture`** reads the tenant and writes the snapshot. It is the manual first-run step.
 - **`plan`** loads the files, reads live state, and prints the plan. It never writes.
-- **`apply`** runs the plan. It prints the plan first and asks for confirmation unless `--yes` is passed. Deletes need `--allow-delete`.
+- **`apply`** runs the plan. It prints the plan first and asks for confirmation unless `--yes` is passed. Deletes need `--allow-delete`. Overwriting a tenant-side change needs `--overwrite-drift` (section 9).
 - **`check`** is `plan` that exits non-zero when there is a difference. It shares all its code with `plan`.
 
-Exit codes: 0 success. 1 differences found by `check`, or a failed item in `apply`. 2 invalid files, name resolution failure, unknown category, snapshot or tenant mismatch, or an auth error.
+Exit codes: 0 success. 1 differences found by `check`, a failed item in `apply`, or a policy `apply` skipped (a delete without `--allow-delete`, or drift without `--overwrite-drift`). 2 invalid files, name resolution failure, unknown category, snapshot or tenant mismatch, or an auth error.
 
 ## 9. Planning
 
@@ -227,10 +232,11 @@ Exit codes: 0 success. 1 differences found by `check`, or a failed item in `appl
 
 | Action | When |
 |---|---|
-| create | No snapshot key for the file, and no custom policy with that name. Also: the key is in the snapshot but its policy is gone from the tenant. Plan notes the policy was removed in the tenant and gets a new ID. |
-| adopt | No snapshot key, and exactly one custom policy with that name. Records the key. Updates the policy if its settings differ. More than one match, or a match that is built-in, is an error with exit 2. |
-| re-key | A file's name matches a managed policy whose own file is gone. The key moves to the new file and nothing is deleted or recreated. This covers renaming a policy folder. |
-| update | Key exists and compared fields differ. |
+| create | No snapshot key for the file, and no custom policy with that name. |
+| recreate | The key is in the snapshot but its policy is gone from the tenant (archived or deleted outside the repo). The policy gets a new ID. This is tenant drift and needs `--overwrite-drift`. |
+| adopt | No snapshot key, and exactly one custom policy with that name. Records the key and sets the baseline. If its settings differ from the file, the update needs `--overwrite-drift`, because the pipeline has never seen those settings. More than one match, or a match that is built-in, is an error with exit 2. |
+| re-key | A file's name matches a managed policy whose own file is gone. The key and its baseline move to the new file, and nothing is deleted or recreated. This covers renaming a policy folder. |
+| update | Key exists and compared fields differ. Labeled by origin (see Drift below). |
 | delete | Key is in the snapshot and its file is gone. Requires `--allow-delete`. If the policy is already gone from the tenant, the record is dropped from the snapshot and nothing is sent. |
 | unmanaged | A tenant policy with no key and no file. Reported, never touched, and never counted as drift. |
 
@@ -243,21 +249,31 @@ Printed on their own lines so a reviewer cannot miss them:
 - Scope widening: an ONLY list that grows, an ALL_EXCEPT list that shrinks, or a dimension removed.
 - Delete. The plan states that delete archives the policy, dismisses its alerts, and that no restore is documented.
 
-### Drift attribution
+### Drift
 
-For each update, `plan` compares the live policy to the snapshot's baseline:
+For each managed policy, `plan` compares three states: the file (desired), the live policy, and the snapshot's `baseline`. Drift means live differs from baseline, which means the tenant changed outside the pipeline.
 
-- Live equals baseline: the repo changed.
-- Live differs from baseline: the tenant changed, which is drift. The plan shows both diffs.
+| File vs live | Live vs baseline | Result |
+|---|---|---|
+| equal | equal | Nothing to do. |
+| equal | differ | Nothing to apply, because the repo already matches the tenant. `apply` refreshes the baseline. |
+| differ | equal | Update, labeled **repo change**. |
+| differ | differ, and file equals baseline | Update, labeled **tenant drift**. Applying reverts the tenant to what the repo says. |
+| differ | differ, and file differs from baseline | Update, labeled **both changed**. The plan shows both diffs. |
 
-`check` fails on any create, adopt, re-key, update, or pending delete.
+An update labeled tenant drift or both changed, a recreate, and an adopt that changes settings all need `--overwrite-drift`. Without it, `apply` skips them (section 10). There are two ways to resolve drift: run the manual apply workflow with `--overwrite-drift` to make the tenant match the repo, or edit the file to match the tenant and merge, after which the repo and tenant agree and `apply` refreshes the baseline.
+
+Delete is gated by `--allow-delete` alone. The plan prints any tenant-side changes next to a pending delete so the person approving it sees them.
+
+`check` fails on any create, recreate, adopt, re-key, update, or pending delete.
 
 ## 10. Apply
 
 - `apply` recomputes the plan from current live state and never trusts a saved plan. A plan from a pull request can be stale by merge time.
 - Order: creates, then updates, then deletes. Each runs in batches of up to 100.
 - An update sends only the fields that changed. A service account without the enforcement permission can still deploy changes that leave enforcement alone, and the permission error appears only when enforcement changes. Rule changes send the full rule. Scope changes send the full scope.
-- The snapshot is rewritten after every batch. Policies saved by a partially failed create are recorded, and the error output names them.
+- Without `--overwrite-drift`, `apply` skips every policy with tenant drift (section 9): updates labeled tenant drift or both changed, recreates, and adopts that change settings. It lists each skipped policy with its diff, applies everything else, and exits 1, the same way skipped deletes behave.
+- The snapshot is rewritten after every batch. Policies saved by a partially failed create are recorded, and the error output names them. A successful create, update, or adopt sets `baseline` to the state just written. A managed policy whose file already equals live gets its baseline refreshed with no API call.
 - A failed item does not stop the run. `apply` finishes everything it can, prints each failure with `errorType` and `errorMessage`, and exits 1.
 - Without `--allow-delete`, pending deletes are listed as skipped and the run exits 1.
 - The token is held in memory only. Error output is scrubbed of the `Authorization` header and secret values.
@@ -281,22 +297,23 @@ client_secret_env: RAC_DEV_CLIENT_SECRET
 |---|---|---|---|
 | plan | pull request | `plan --env dev`, posted as the job summary | no |
 | apply | merge to main | `apply --env dev --yes`, then commits the snapshot to main | yes |
-| delete | manual dispatch | `apply --allow-delete`, with a confirmation input | yes |
+| apply-force | manual dispatch | `apply --env dev --yes` with optional `--allow-delete` and `--overwrite-drift`, chosen by checkbox inputs | yes |
 | check | nightly schedule | `check --env dev` | no |
 
-- **Apply runs on every merge**, under a per-environment `concurrency` group, using a GitHub environment so production can later require a reviewer. The delete workflow joins the same group, so a delete and an apply never run at once.
-- **Apply never passes `--allow-delete`.** If a file was removed, apply does the rest, lists the skipped delete, and exits 1. The run stays red until someone runs the delete workflow.
-- **Both write workflows commit the snapshot** (apply and delete), and they do so even when the command fails (`if: always()`), so partial progress is never lost. The commit step runs `git pull --rebase` before pushing, because main may have moved during the run. Commits made with `GITHUB_TOKEN` do not trigger workflows, and the message also carries `[skip ci]`. The workflows need `contents: write`, and a branch-protection bypass for the bot if main is protected.
+- **Apply runs on every merge**, under a per-environment `concurrency` group, using a GitHub environment so production can later require a reviewer. The apply-force workflow joins the same group, so two writes never run at once.
+- **The merge-triggered apply never passes `--allow-delete` or `--overwrite-drift`.** If a file was removed, or a managed policy was changed in the tenant, apply does the rest, lists what it skipped, and exits 1. The run stays red until someone either runs apply-force with the matching checkbox or edits the repo so it agrees with the tenant.
+- **Both write workflows commit the snapshot** (apply and apply-force), and they do so even when the command fails (`if: always()`), so partial progress is never lost. The commit step runs `git pull --rebase` before pushing, because main may have moved during the run. Commits made with `GITHUB_TOKEN` do not trigger workflows, and the message also carries `[skip ci]`. The workflows need `contents: write`, and a branch-protection bypass for the bot if main is protected.
 - **Plan and check use read-only credentials.** A pull request that edits `src/` runs with these secrets, so they must never be write-capable. The workflows map a read-only service account's secrets into the same variable names. Pull requests from forks get no secrets, so plan does not run for them.
 - **`capture`** is a manual bootstrap step and is not in a workflow.
 
 ## 13. Testing
 
-- **`plan.py`** is table-driven and needs no tenant. It covers each action, each risk flag, scope widening in both directions, repo change versus tenant drift, ambiguous adoption, a built-in name match, re-key, and a key whose policy was removed in the tenant.
+- **`plan.py`** is table-driven and needs no tenant. It covers each action, each risk flag, scope widening in both directions, every row of the drift table, ambiguous adoption, an adopt that changes settings, a built-in name match, re-key, recreate, and a pending delete on a drifted policy.
+- **Drift gate.** Tests assert that `apply` skips each drifted case and exits 1 without `--overwrite-drift`, applies it with the flag, that `capture` never changes a `baseline`, and that a successful apply sets the baseline to the state it wrote.
 - **Models.** Unknown fields, bad keys, missing required fields, and out-of-range lengths and list sizes are rejected.
 - **Client.** `httpx.MockTransport` with recorded responses. Tests assert the exact variables sent: update carries only changed fields, scope is a full replacement, create and update use their different list shapes, and a partially failed create is parsed.
 - **Resolver.** Exact match with zero, one, and several hits, including names that differ only by case.
-- **Integration**, marked `integration` and skipped unless dev credentials are set. It creates a uniquely named throwaway policy, then runs plan, apply, and check, expecting exit 0, and deletes it with `--allow-delete`. Delete archives with no documented restore, so names are unique per run.
+- **Integration**, marked `integration` and skipped unless dev credentials are set. It creates a uniquely named throwaway policy, then runs plan, apply, and check, expecting exit 0. It then changes the policy directly through the API, expects `check` to report tenant drift and `apply` to skip it, and expects `apply --overwrite-drift` to restore it. Last, it deletes the policy with `--allow-delete`. Delete archives with no documented restore, so names are unique per run.
 - **Fixtures.** The first dev `capture` is scrubbed and becomes the fixture set for the normalizer and client tests.
 
 ## 14. Open items to settle in the dev tenant
@@ -310,6 +327,7 @@ The API reference does not settle these. Each is confirmed during implementation
 5. **Read-only role.** Whether the tenant can create a read-only service account for plan and check.
 6. **`enforcementTypeAvailability`.** The policy read type has this field. It may limit which enforcement types a policy accepts, and may affect plan validation.
 7. **Schema introspection.** Whether the endpoint allows introspection. If it does, a generated typed client becomes an option later.
+8. **Baseline comparison fields.** Which read-side fields change on their own (`lastUpdatedAt` is excluded already) and so must stay out of the drift comparison. Settled from two captures taken a few minutes apart with no changes in between.
 
 ## 15. Deliverables for the example role
 
