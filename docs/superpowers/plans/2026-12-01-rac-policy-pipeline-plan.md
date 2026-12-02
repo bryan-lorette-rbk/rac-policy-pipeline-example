@@ -1448,6 +1448,7 @@ import pytest
 
 from racpolicy.client import MAX_BATCH, GraphClient
 from racpolicy.errors import ApiError
+from racpolicy.output import register_secret
 
 SECRET = "fake-client-secret-0123456789"
 TOKEN = "fake.access-token_0123456789"
@@ -1712,6 +1713,83 @@ def test_a_malformed_policy_page_is_an_api_error():
     server = Server({"data": {"agentCloudPolicies": {"nodes": [{"id": "1"}]}}})
     with pytest.raises(ApiError, match="unexpected response shape"):
         make(server).list_policies()
+
+
+class TokenServer(Server):
+    """A tenant whose token endpoint returns a scripted reply."""
+
+    def __init__(self, token_reply, *replies):
+        super().__init__(*replies)
+        self.token_reply = token_reply
+
+    def __call__(self, request):
+        if request.url.path == "/api/client_token":
+            if isinstance(self.token_reply, httpx.Response):
+                return self.token_reply
+            return httpx.Response(200, json={"access_token": self.token_reply})
+        return super().__call__(request)
+
+
+@pytest.mark.parametrize("token", [123, None, "", ["x"]])
+def test_a_non_string_or_empty_access_token_is_an_api_error(token):
+    with pytest.raises(ApiError, match="no access_token"):
+        make(TokenServer(token)).execute("query { a }")
+
+
+@pytest.mark.parametrize(
+    ("errors", "text"),
+    [("boom", "boom"), (["first", "second"], "first; second"), ({"message": "single"}, "single")],
+)
+def test_errors_of_any_shape_become_text(errors, text):
+    server = Server({"errors": errors})
+    with pytest.raises(ApiError) as error:
+        make(server).execute("query { a }")
+    assert text in str(error.value)
+
+
+def test_a_nested_error_holding_a_secret_does_not_leak():
+    secret = 'fake\\secret"value-0123456789'
+    register_secret(secret)
+    server = Server({"errors": [{"message": {"detail": secret}}, {"extensions": secret}]})
+    with pytest.raises(ApiError) as error:
+        make(server).execute("query { a }")
+    assert secret not in str(error.value)
+    assert "<non-text error>" in str(error.value)
+
+
+def test_an_unhashable_cursor_does_not_advance():
+    server = Server(page([], more=True, cursor=["x"]))
+    with pytest.raises(ApiError, match="did not advance"):
+        make(server).list_policies()
+
+
+def test_an_agent_node_without_an_id_is_an_api_error():
+    server = Server(lookup_page("agentCloudAgents", [{"name": "A"}]))
+    with pytest.raises(ApiError, match="unexpected response shape"):
+        make(server).find_agents_by_name(["A"])
+
+
+def test_an_overflowing_index_is_an_api_error():
+    body = (
+        b'{"data":{"deleteAgentCloudPolicies":{"results":[{"index":1e400,"policyId":"p",'
+        b'"isSuccessful":true,"errorType":null,"errorMessage":null}]}}}'
+    )
+    reply = httpx.Response(200, content=body, headers={"content-type": "application/json"})
+    with pytest.raises(ApiError):
+        make(Server(reply)).delete_policies(["p"])
+
+
+DEEP = b"[" * 100000 + b"]" * 100000
+
+
+def test_a_deeply_nested_graphql_reply_is_an_api_error():
+    with pytest.raises(ApiError, match="not JSON"):
+        make(Server(httpx.Response(200, content=DEEP))).execute("query { a }")
+
+
+def test_a_deeply_nested_token_reply_is_an_api_error():
+    with pytest.raises(ApiError):
+        make(TokenServer(httpx.Response(200, content=DEEP))).execute("query { a }")
 ```
 
 - [ ] **Step 2: Run them and confirm they fail**
@@ -1803,6 +1881,15 @@ def _fail(message: str) -> ApiError:
     return ApiError(scrub(message))
 
 
+def _error_text(error: Any) -> str:
+    """Only text from the server reaches a message, never a repr of a structure."""
+    if isinstance(error, dict) and isinstance(error.get("message"), str):
+        return error["message"]
+    if isinstance(error, str):
+        return error
+    return "<non-text error>"
+
+
 def _chunks(values: Sequence[Any], size: int) -> Iterator[Sequence[Any]]:
     for start in range(0, len(values), size):
         yield values[start : start + size]
@@ -1867,8 +1954,10 @@ class GraphClient:
             raise _fail(f"token request failed with HTTP {response.status_code}{suffix}")
         try:
             token = response.json()["access_token"]
-        except (ValueError, KeyError, TypeError):
+        except (ValueError, RecursionError, KeyError, TypeError):
             raise _fail("token response had no access_token") from None
+        if not isinstance(token, str) or not token:
+            raise _fail("token response had no access_token")
         announce_token(token)
         self._token = token
 
@@ -1884,12 +1973,13 @@ class GraphClient:
             raise _fail(f"request refused with HTTP {response.status_code}")
         try:
             body = response.json()
-        except ValueError:
+        except (ValueError, RecursionError):
             raise _fail("response was not JSON") from None
         if not isinstance(body, dict):
             raise _fail("response was not a JSON object")
         if body.get("errors"):
-            messages = "; ".join(str(e.get("message", e)) for e in body["errors"])
+            errors = body["errors"] if isinstance(body["errors"], list) else [body["errors"]]
+            messages = "; ".join(_error_text(e) for e in errors)
             raise _fail(f"GraphQL errors: {messages}")
         data = body.get("data")
         if not isinstance(data, dict):
@@ -1911,7 +2001,7 @@ class GraphClient:
                 raise _fail(f"unexpected response shape for {field}") from None
             if not more:
                 return nodes
-            if after is None or after in seen:
+            if not isinstance(after, str) or after in seen:
                 raise _fail(f"pagination did not advance for {field}")
             seen.add(after)
         raise _fail(f"{field} returned more than {MAX_PAGES} pages")
@@ -1922,7 +2012,10 @@ class GraphClient:
         found: dict[str, dict[str, Any]] = {}
         for chunk in _chunks(sorted(set(values)), LOOKUP_CHUNK):
             for node in self._paged(query, field, {"filter": {key: list(chunk)}}):
-                found[str(node["id"])] = node
+                try:
+                    found[str(node["id"])] = node
+                except (KeyError, TypeError):
+                    raise _fail(f"unexpected response shape for {field}") from None
         return list(found.values())
 
     def list_policies(
@@ -1977,7 +2070,7 @@ class GraphClient:
                 )
                 for item in data[field]["results"]
             ]
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, OverflowError):
             raise _fail(f"unexpected response shape for {field}") from None
         if len(results) != count:
             raise _fail(f"{field}: {count} results expected, {len(results)} returned")
