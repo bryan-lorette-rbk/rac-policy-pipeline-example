@@ -9,7 +9,7 @@ import typer
 
 _secrets: set[str] = set()
 _BEARER = re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}")
-_COMMAND = re.compile(r"(?m)^(\s*)::")
+_COMMAND = re.compile(r"^(\s*)::")
 
 
 def register_secret(value: str | None) -> None:
@@ -17,6 +17,10 @@ def register_secret(value: str | None) -> None:
     if value and value.strip():
         _secrets.add(value)
         _secrets.add(quote(value, safe=""))
+        stripped = value.strip()
+        if stripped != value:
+            _secrets.add(stripped)
+            _secrets.add(quote(stripped, safe=""))
 
 
 def clear_secrets() -> None:
@@ -34,7 +38,7 @@ def neutralize(text: str) -> str:
 
     Policy rule text comes from pull request authors and is printed into CI logs.
     """
-    return _COMMAND.sub(r"\1: :", text)
+    return "".join(_COMMAND.sub(r"\1: :", line) for line in text.splitlines(keepends=True))
 
 
 def emit(message: str = "", *, err: bool = False) -> None:

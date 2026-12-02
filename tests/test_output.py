@@ -1,8 +1,11 @@
 import logging
 
+import pytest
+
 from racpolicy.output import (
     announce_token,
     emit,
+    neutralize,
     pin_loggers,
     register_secret,
     scrub,
@@ -74,3 +77,18 @@ def test_pin_loggers_sets_warning():
     pin_loggers()
     assert logging.getLogger("httpx").level == logging.WARNING
     assert logging.getLogger("httpcore").level == logging.WARNING
+
+
+@pytest.mark.parametrize("sep", ["\r", "\r\n", "\x0b", "\x0c", "\x85", "\u2028", "\u2029"])
+def test_every_line_break_starts_a_new_line_for_neutralize(sep):
+    assert neutralize("x" + sep + "::error::boom") == "x" + sep + ": :error::boom"
+
+
+def test_neutralize_keeps_text_without_commands_unchanged():
+    text = "plain line\nmid ::stays here\n  indented text\n"
+    assert neutralize(text) == text
+
+
+def test_a_padded_secret_is_scrubbed_in_its_stripped_form():
+    register_secret("  s3cr3t-padded-value  \n")
+    assert scrub("value s3cr3t-padded-value end") == "value *** end"
