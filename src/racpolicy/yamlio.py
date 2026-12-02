@@ -73,6 +73,10 @@ def read_mapping(path: Path, max_bytes: int) -> dict[str, Any]:
         raise ConfigError(f"{path}: invalid YAML: {_describe(error)}") from None
     except RecursionError:
         raise ConfigError(f"{path}: YAML is nested too deeply") from None
+    except (ValueError, AttributeError, OverflowError, TypeError) as error:
+        raise ConfigError(
+            f"{path}: invalid YAML: cannot read a value ({type(error).__name__})"
+        ) from None
     if data is None:
         raise ConfigError(f"{path}: file is empty")
     if not isinstance(data, dict):

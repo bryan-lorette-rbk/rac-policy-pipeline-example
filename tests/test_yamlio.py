@@ -33,6 +33,10 @@ def test_utf8_bom_and_crlf_load_normally(tmp_path):
         ("a: !!python/object/apply:os.system ['echo hi']\n", "invalid YAML"),
         ("a: [1\n", "invalid YAML"),
         ("<<: {x: 1}\n", "merge keys"),
+        ("a: 2001-13-45\n", "invalid YAML"),
+        ("a: !!int abc\n", "invalid YAML"),
+        ("a: !!float abc\n", "invalid YAML"),
+        ("a: !!timestamp nope\n", "invalid YAML"),
     ],
 )
 def test_rejects_unsafe_or_unusable_files(tmp_path, text, fragment):
@@ -42,6 +46,14 @@ def test_rejects_unsafe_or_unusable_files(tmp_path, text, fragment):
     message = str(error.value)
     assert str(path) in message
     assert fragment in message
+
+
+def test_rejects_an_integer_with_too_many_digits(tmp_path):
+    path = put(tmp_path, "a: " + "1" * 5000 + "\n")
+    with pytest.raises(ConfigError) as error:
+        read_mapping(path, 10_000)
+    assert str(path) in str(error.value)
+    assert "invalid YAML" in str(error.value)
 
 
 def test_rejects_deep_nesting(tmp_path):
