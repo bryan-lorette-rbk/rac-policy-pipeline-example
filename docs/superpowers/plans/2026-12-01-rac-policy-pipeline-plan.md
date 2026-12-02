@@ -7010,6 +7010,13 @@ def test_the_readme_covers_the_four_commands_and_both_safety_flags():
         assert needle in text
 
 
+def test_the_readme_is_complete_and_its_code_fences_are_balanced():
+    text = (ROOT / "README.md").read_text()
+    assert text.count("```") % 2 == 0, "an unclosed code fence usually means a truncated file"
+    assert "## Quickstart" in text and "## Maintenance" in text
+    assert text.rstrip().endswith("(https://developer.rubrik.com/Rubrik-Security-Cloud-API/API-Reference/).")
+
+
 def test_the_docs_say_the_sample_is_dev_only_and_import_is_not_built():
     text = (ROOT / "README.md").read_text() + (ROOT / "docs" / "walkthrough.md").read_text()
     assert "dev tenant" in text.lower() or "non-production" in text.lower()
@@ -7107,7 +7114,7 @@ client_secret_env: RAC_DEV_CLIENT_SECRET
 
 - [ ] **Step 4: Write the README**
 
-```markdown file=README.md
+````markdown file=README.md
 # Rubrik Agent Cloud policies as code
 
 Manage Rubrik Agent Cloud **custom policies** from a Git repository through the public
@@ -7196,7 +7203,7 @@ templates/policy.yaml        a starter that is inactive and monitor-only
 The Graph client is hand-written, so an API change shows up as a failed run, not a compile
 error. Watch the changelog and deprecations pages in the
 [API reference](https://developer.rubrik.com/Rubrik-Security-Cloud-API/API-Reference/).
-```
+````
 
 - [ ] **Step 5: Write the walkthrough, adoption guide, and permissions page**
 
