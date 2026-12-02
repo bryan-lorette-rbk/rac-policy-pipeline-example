@@ -38,3 +38,32 @@ def write_env(root: Path, name: str = "dev", tenant: str = "example.my.rubrik.co
     }
     path.write_text(yaml.safe_dump(data, sort_keys=False))
     return path
+
+
+def api_node(**overrides: Any) -> dict[str, Any]:
+    """A custom policy as the Graph API returns it. Matches policy_data() by default."""
+    node: dict[str, Any] = {
+        "id": "00000000-0000-4000-8000-000000000001",
+        "name": "No PII in prompts",
+        "description": None,
+        "status": "INACTIVE",
+        "enforcementType": "MONITOR",
+        "severity": "HIGH",
+        "source": "CUSTOM",
+        "enforcedSurfaces": ["PROMPT"],
+        "monitoredSurfaces": ["PROMPT"],
+        "categories": [],
+        "isAddedToAccount": True,
+        "lastUpdatedAt": "2026-11-30T12:00:00Z",
+        "enforcementTypeAvailability": [],
+        "naturalLanguageRule": {
+            "instructions": "Flag prompts that contain personal data.",
+            "definitions": None,
+            "safe": None,
+            "violates": None,
+            "examples": [],
+        },
+        "scope": {"agents": None, "tools": None},
+    }
+    node.update(overrides)
+    return node
