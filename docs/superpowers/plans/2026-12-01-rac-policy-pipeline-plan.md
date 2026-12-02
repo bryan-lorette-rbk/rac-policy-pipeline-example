@@ -1132,7 +1132,11 @@ def validate(model: type[M], data: dict[str, Any], label: str) -> M:
 
 def load_environment(root: Path, env: str) -> EnvironmentConfig:
     path = environment_path(root, env)
-    if not path.is_file():
+    try:
+        exists = path.is_file()
+    except OSError as error:
+        raise ConfigError(f"{path}: cannot be read ({error.strerror or error})") from None
+    if not exists:
         raise ConfigError(f"environment file {path} does not exist")
     return validate(EnvironmentConfig, read_mapping(path, ENVIRONMENT_MAX_BYTES), str(path))
 
@@ -1156,7 +1160,11 @@ def load_policies(root: Path) -> dict[str, DesiredPolicy]:
         raise ConfigError(f"{directory} does not exist; run from the repo root or pass --root")
     policies: dict[str, DesiredPolicy] = {}
     problems: list[str] = []
-    for folder in sorted(p for p in directory.iterdir() if p.is_dir()):
+    try:
+        folders = sorted(p for p in directory.iterdir() if p.is_dir())
+    except OSError as error:
+        raise ConfigError(f"{directory}: cannot be read ({error.strerror or error})") from None
+    for folder in folders:
         key = folder.name
         if re.fullmatch(KEY_PATTERN, key) is None:
             problems.append(
@@ -1164,7 +1172,12 @@ def load_policies(root: Path) -> dict[str, DesiredPolicy]:
             )
             continue
         file = folder / POLICY_FILE
-        if not file.is_file():
+        try:
+            exists = file.is_file()
+        except OSError as error:
+            problems.append(f"{file}: cannot be read ({error.strerror or error})")
+            continue
+        if not exists:
             problems.append(f"{folder}: missing {POLICY_FILE}")
             continue
         try:
