@@ -2134,6 +2134,8 @@ git commit -m "Add the GraphQL client with token handling, paging, and batch mut
 - [ ] **Step 1: Append the API node builder to the test helpers**
 
 ```python file=tests/helpers.py append
+
+
 def api_node(**overrides: Any) -> dict[str, Any]:
     """A custom policy as the Graph API returns it. Matches policy_data() by default."""
     node: dict[str, Any] = {
@@ -2178,6 +2180,7 @@ from racpolicy.normalize import (
     live_from_api,
     update_input,
 )
+from racpolicy.output import register_secret
 from tests.helpers import api_node, policy_data
 
 AGENT = "00000000-0000-4000-8000-0000000000a1"
@@ -2360,6 +2363,42 @@ def test_canonical_policies_compare_by_value():
     assert want(status="ACTIVE") != want()
     assert CanonRule(instructions="x") == CanonRule(instructions="x", safe="")
     assert want().status is Status.INACTIVE
+
+
+SECRET = 'fake\\secret"value-0123456789'
+
+
+@pytest.fixture
+def secret():
+    register_secret(SECRET)
+    return SECRET
+
+
+def _assert_clean(error, field):
+    text = str(error.value)
+    assert SECRET not in text
+    assert "value-0123456789" not in text
+    assert field in text
+    assert "unexpected shape" in text
+
+
+def test_an_error_for_a_bad_status_does_not_echo_the_server_value(secret):
+    with pytest.raises(ApiError) as error:
+        canon_from_api(api_node(status=secret))
+    _assert_clean(error, "status")
+
+
+def test_an_error_for_a_bad_source_does_not_echo_the_server_value(secret):
+    with pytest.raises(ApiError) as error:
+        live_from_api(api_node(source=secret))
+    _assert_clean(error, "source")
+
+
+def test_an_error_for_a_bad_scope_mode_does_not_echo_the_server_value(secret):
+    node = api_node(scope={"agents": {"mode": secret, "ids": []}, "tools": None})
+    with pytest.raises(ApiError) as error:
+        canon_from_api(node)
+    _assert_clean(error, "scope.agents.mode")
 ```
 
 - [ ] **Step 3: Run them and confirm they fail**
@@ -2477,26 +2516,63 @@ from racpolicy.models import DesiredPolicy, Example, Source
 from racpolicy.output import scrub
 
 
-def _target_from_api(raw: dict[str, Any] | None) -> CanonTarget | None:
+class _Fields(Exception):
+    """Failing field paths found below the top level. Carries paths only, no values."""
+
+    def __init__(self, fields: list[str]) -> None:
+        super().__init__("invalid fields")
+        self.fields = fields
+
+
+def _locations(error: ValidationError, prefix: str = "") -> list[str]:
+    return [prefix + ".".join(str(part) for part in e["loc"]) for e in error.errors()]
+
+
+def _target_from_api(raw: dict[str, Any] | None, name: str) -> CanonTarget | None:
     if not raw:
         return None
-    return CanonTarget(mode=raw["mode"], ids=tuple(str(i) for i in raw.get("ids") or ()))
+    try:
+        return CanonTarget(mode=raw["mode"], ids=tuple(str(i) for i in raw.get("ids") or ()))
+    except ValidationError as error:
+        raise _Fields(_locations(error, f"scope.{name}.")) from None
 
 
 def _rule_from_api(raw: dict[str, Any] | None) -> CanonRule | None:
     if raw is None:
         return None
-    examples = tuple(
-        Example(classification=item["classification"], content=item["content"])
-        for item in raw.get("examples") or ()
-    )
-    return CanonRule(
-        instructions=raw["instructions"],
-        definitions=raw.get("definitions"),
-        safe=raw.get("safe"),
-        violates=raw.get("violates"),
-        examples=examples,
-    )
+    try:
+        examples = tuple(
+            Example(classification=item["classification"], content=item["content"])
+            for item in raw.get("examples") or ()
+        )
+        return CanonRule(
+            instructions=raw["instructions"],
+            definitions=raw.get("definitions"),
+            safe=raw.get("safe"),
+            violates=raw.get("violates"),
+            examples=examples,
+        )
+    except ValidationError as error:
+        raise _Fields(_locations(error, "naturalLanguageRule.")) from None
+
+
+def _failure(node: Any, error: Exception) -> ApiError:
+    """An ApiError that names the policy and the failing fields, never server values.
+
+    Exception text is left out on purpose: pydantic and Enum errors repr the server's
+    value, which can hide a secret from scrub (repr doubles backslashes).
+    """
+    raw_id = node.get("id") if isinstance(node, dict) else None
+    label = f"policy {raw_id if isinstance(raw_id, str) else '?'}"
+    if isinstance(error, _Fields | ValidationError):
+        found = error.fields if isinstance(error, _Fields) else _locations(error)
+        fields = sorted(set(found))
+        detail = "invalid fields: " + ", ".join(fields)
+    elif isinstance(error, KeyError):
+        detail = f"missing key {str(error.args[0])!r}" if error.args else "missing key"
+    else:
+        detail = type(error).__name__
+    return ApiError(scrub(f"{label}: unexpected shape ({detail})"))
 
 
 def canon_from_api(node: dict[str, Any]) -> CanonPolicy:
@@ -2513,27 +2589,29 @@ def canon_from_api(node: dict[str, Any]) -> CanonPolicy:
             categories=tuple(item["name"] for item in node.get("categories") or ()),
             rule=_rule_from_api(node.get("naturalLanguageRule")),
             scope=CanonScope(
-                agents=_target_from_api(scope.get("agents")),
-                tools=_target_from_api(scope.get("tools")),
+                agents=_target_from_api(scope.get("agents"), "agents"),
+                tools=_target_from_api(scope.get("tools"), "tools"),
             ),
         )
-    except (KeyError, TypeError, AttributeError, ValidationError) as error:
-        detail = f"{type(error).__name__}: {error}"
-        label = f"policy {node.get('id', '?')}"
-        raise ApiError(scrub(f"{label}: unexpected shape ({detail})")) from None
+    except (KeyError, TypeError, AttributeError, ValidationError, _Fields) as error:
+        raise _failure(node, error) from None
 
 
 def live_from_api(node: dict[str, Any]) -> LivePolicy:
     policy = canon_from_api(node)
     try:
+        try:
+            source = Source(node["source"])
+        except ValueError:
+            raise _Fields(["source"]) from None
         return LivePolicy(
             id=str(node["id"]),
-            source=Source(node["source"]),
+            source=source,
             is_added_to_account=bool(node.get("isAddedToAccount", True)),
             policy=policy,
         )
-    except (KeyError, ValueError, ValidationError) as error:
-        raise ApiError(scrub(f"policy {node.get('id', '?')}: unexpected shape ({error})")) from None
+    except (KeyError, ValueError, ValidationError, _Fields) as error:
+        raise _failure(node, error) from None
 
 
 def canon_from_desired(desired: DesiredPolicy, scope: CanonScope) -> CanonPolicy:
