@@ -6,6 +6,7 @@ import pytest
 
 from racpolicy.client import MAX_BATCH, GraphClient
 from racpolicy.errors import ApiError
+from racpolicy.output import register_secret
 
 SECRET = "fake-client-secret-0123456789"
 TOKEN = "fake.access-token_0123456789"
@@ -270,3 +271,80 @@ def test_a_malformed_policy_page_is_an_api_error():
     server = Server({"data": {"agentCloudPolicies": {"nodes": [{"id": "1"}]}}})
     with pytest.raises(ApiError, match="unexpected response shape"):
         make(server).list_policies()
+
+
+class TokenServer(Server):
+    """A tenant whose token endpoint returns a scripted reply."""
+
+    def __init__(self, token_reply, *replies):
+        super().__init__(*replies)
+        self.token_reply = token_reply
+
+    def __call__(self, request):
+        if request.url.path == "/api/client_token":
+            if isinstance(self.token_reply, httpx.Response):
+                return self.token_reply
+            return httpx.Response(200, json={"access_token": self.token_reply})
+        return super().__call__(request)
+
+
+@pytest.mark.parametrize("token", [123, None, "", ["x"]])
+def test_a_non_string_or_empty_access_token_is_an_api_error(token):
+    with pytest.raises(ApiError, match="no access_token"):
+        make(TokenServer(token)).execute("query { a }")
+
+
+@pytest.mark.parametrize(
+    ("errors", "text"),
+    [("boom", "boom"), (["first", "second"], "first; second"), ({"message": "single"}, "single")],
+)
+def test_errors_of_any_shape_become_text(errors, text):
+    server = Server({"errors": errors})
+    with pytest.raises(ApiError) as error:
+        make(server).execute("query { a }")
+    assert text in str(error.value)
+
+
+def test_a_nested_error_holding_a_secret_does_not_leak():
+    secret = 'fake\\secret"value-0123456789'
+    register_secret(secret)
+    server = Server({"errors": [{"message": {"detail": secret}}, {"extensions": secret}]})
+    with pytest.raises(ApiError) as error:
+        make(server).execute("query { a }")
+    assert secret not in str(error.value)
+    assert "<non-text error>" in str(error.value)
+
+
+def test_an_unhashable_cursor_does_not_advance():
+    server = Server(page([], more=True, cursor=["x"]))
+    with pytest.raises(ApiError, match="did not advance"):
+        make(server).list_policies()
+
+
+def test_an_agent_node_without_an_id_is_an_api_error():
+    server = Server(lookup_page("agentCloudAgents", [{"name": "A"}]))
+    with pytest.raises(ApiError, match="unexpected response shape"):
+        make(server).find_agents_by_name(["A"])
+
+
+def test_an_overflowing_index_is_an_api_error():
+    body = (
+        b'{"data":{"deleteAgentCloudPolicies":{"results":[{"index":1e400,"policyId":"p",'
+        b'"isSuccessful":true,"errorType":null,"errorMessage":null}]}}}'
+    )
+    reply = httpx.Response(200, content=body, headers={"content-type": "application/json"})
+    with pytest.raises(ApiError):
+        make(Server(reply)).delete_policies(["p"])
+
+
+DEEP = b"[" * 100000 + b"]" * 100000
+
+
+def test_a_deeply_nested_graphql_reply_is_an_api_error():
+    with pytest.raises(ApiError, match="not JSON"):
+        make(Server(httpx.Response(200, content=DEEP))).execute("query { a }")
+
+
+def test_a_deeply_nested_token_reply_is_an_api_error():
+    with pytest.raises(ApiError):
+        make(TokenServer(httpx.Response(200, content=DEEP))).execute("query { a }")

@@ -79,6 +79,15 @@ def _fail(message: str) -> ApiError:
     return ApiError(scrub(message))
 
 
+def _error_text(error: Any) -> str:
+    """Only text from the server reaches a message, never a repr of a structure."""
+    if isinstance(error, dict) and isinstance(error.get("message"), str):
+        return error["message"]
+    if isinstance(error, str):
+        return error
+    return "<non-text error>"
+
+
 def _chunks(values: Sequence[Any], size: int) -> Iterator[Sequence[Any]]:
     for start in range(0, len(values), size):
         yield values[start : start + size]
@@ -143,7 +152,7 @@ class GraphClient:
             raise _fail(f"token request failed with HTTP {response.status_code}{suffix}")
         try:
             token = response.json()["access_token"]
-        except (ValueError, KeyError, TypeError):
+        except (ValueError, RecursionError, KeyError, TypeError):
             raise _fail("token response had no access_token") from None
         if not isinstance(token, str) or not token:
             raise _fail("token response had no access_token")
@@ -162,15 +171,13 @@ class GraphClient:
             raise _fail(f"request refused with HTTP {response.status_code}")
         try:
             body = response.json()
-        except ValueError:
+        except (ValueError, RecursionError):
             raise _fail("response was not JSON") from None
         if not isinstance(body, dict):
             raise _fail("response was not a JSON object")
         if body.get("errors"):
             errors = body["errors"] if isinstance(body["errors"], list) else [body["errors"]]
-            messages = "; ".join(
-                str(e.get("message", e)) if isinstance(e, dict) else str(e) for e in errors
-            )
+            messages = "; ".join(_error_text(e) for e in errors)
             raise _fail(f"GraphQL errors: {messages}")
         data = body.get("data")
         if not isinstance(data, dict):
@@ -261,7 +268,7 @@ class GraphClient:
                 )
                 for item in data[field]["results"]
             ]
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, OverflowError):
             raise _fail(f"unexpected response shape for {field}") from None
         if len(results) != count:
             raise _fail(f"{field}: {count} results expected, {len(results)} returned")
