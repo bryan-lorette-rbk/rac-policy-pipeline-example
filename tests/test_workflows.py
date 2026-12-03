@@ -178,6 +178,8 @@ def test_the_snapshot_commit_stages_only_state_and_never_everything():
             assert adds == ["git add state/"], f"{name}: {adds}"
             for banned in ("commit -a", "commit --all", "add --all", "add -A", "add ."):
                 assert banned not in script, f"{name}: {banned}"
+            assert not re.search(r"git commit.* (-a|--all)\b", script), f"{name}: commit -a"
+            assert "git stage" not in script and "git -C" not in script, name
 
 
 def test_apply_push_trigger_has_only_a_branch_filter():
@@ -189,12 +191,12 @@ def test_plan_skips_pull_requests_from_forks():
     assert job["if"] == "github.event.pull_request.head.repo.full_name == github.repository"
 
 
-def test_plan_summary_uses_a_four_backtick_fence():
+def test_plan_summary_indents_the_plan_instead_of_fencing_it():
     script = next(s["run"] for s in steps(ROOT / ".github/workflows/plan.yml")
                   if "GITHUB_STEP_SUMMARY" in s.get("run", ""))
-    assert "````" in script
-    message = "a three-backtick fence can be closed by plan text"
-    assert not re.search(r"(?<!`)```(?!`)", script), message
+    assert "sed 's/^/    /' plan.txt" in script
+    fences = [line for line in script.splitlines() if re.search(r"`{3,}", line)]
+    assert not fences, f"plan text can close a fence: {fences}"
 
 
 def test_codeowners_covers_the_security_relevant_paths():
