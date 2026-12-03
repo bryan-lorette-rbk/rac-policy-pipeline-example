@@ -239,3 +239,35 @@ def test_a_precomposed_file_name_does_not_adopt_a_decomposed_live_name():
     assert precomposed != decomposed
     plan = build_plan({"cafe": want(name=precomposed)}, [live(name=decomposed)], None)
     assert only_item(plan).action is Action.CREATE
+
+
+def test_a_vanished_policy_adopts_a_same_named_custom_policy_with_equal_settings():
+    # A previous recreate may have been saved without being recorded.
+    saved = live(id=ID2)
+    plan = build_plan({"no-pii": want()}, [saved], snap(managed()))
+    adopt, refresh = plan.items
+    assert adopt.action is Action.ADOPT
+    assert adopt.policy_id == ID2 and not adopt.needs_overwrite
+    assert refresh.action is Action.REFRESH and refresh.key == "no-pii"
+    assert refresh.want is None and refresh.policy_id == ID1
+    assert plan.pending() == [adopt] and plan.has_changes()
+
+
+def test_a_vanished_policy_with_a_same_named_policy_that_differs_stays_a_recreate():
+    other = live(id=ID2, severity="LOW")
+    plan = build_plan({"no-pii": want()}, [other], snap(managed()))
+    item = only_item(plan)
+    assert item.action is Action.RECREATE and item.needs_overwrite
+    assert [u.id for u in plan.unmanaged] == [ID2]
+
+
+def test_a_vanished_policy_with_two_equal_same_named_policies_stays_a_recreate():
+    twins = [live(id=ID2), live(id=ID3)]
+    item = only_item(build_plan({"no-pii": want()}, twins, snap(managed())))
+    assert item.action is Action.RECREATE and item.needs_overwrite
+
+
+def test_a_vanished_policy_never_adopts_a_same_named_built_in():
+    built_in = live(id=ID2, source="BUILT_IN", naturalLanguageRule=None)
+    item = only_item(build_plan({"no-pii": want()}, [built_in], snap(managed())))
+    assert item.action is Action.RECREATE and item.needs_overwrite

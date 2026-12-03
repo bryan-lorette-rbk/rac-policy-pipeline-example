@@ -332,3 +332,76 @@ def test_recovery_does_not_claim_one_saved_policy_for_two_items_with_the_same_na
     assert len(fake.policies) == 1
     assert result.snapshot.managed() == {}
     assert [o.ok for o in result.outcomes] == [False, False]
+
+
+def assert_no_duplicate_keys(saved):
+    for snapshot in saved:
+        Snapshot.model_validate(snapshot.model_dump())
+        keys = [r.key for r in snapshot.policies if r.key]
+        assert len(keys) == len(set(keys)), keys
+
+
+def assert_adopted_after_a_lost_recreate(fake, second, old_id):
+    creates_before = list(fake.create_batches)
+    third, saved = run(fake, {"no-pii": {}}, on_disk=second.snapshot, overwrite_drift=True)
+    assert third.exit_code == 0
+    assert fake.create_batches == creates_before
+    assert_no_duplicate_keys(saved)
+    (new_id,) = fake.policies
+    assert [n["name"] for n in fake.policies.values()] == ["No PII in prompts"]
+    keyed = [r for r in third.snapshot.policies if r.key == "no-pii"]
+    assert [r.id for r in keyed] == [new_id]
+    assert old_id not in {r.id for r in third.snapshot.policies}
+
+
+def test_a_recreate_that_was_saved_but_not_recorded_is_adopted_not_duplicated():
+    from racpolicy.client import ItemResult
+
+    fake = FakeTenant()
+    first, _ = run(fake, {"no-pii": {}})
+    (old_id,) = fake.policies
+    del fake.policies[old_id]
+
+    real_create = fake.create_policies
+
+    def saved_but_no_id(items):
+        # The server saves the policy, but the response carries no id to record.
+        return [ItemResult(r.index, None, True, None, None) for r in real_create(items)]
+
+    fake.create_policies = saved_but_no_id
+    second, _ = run(fake, {"no-pii": {}}, on_disk=first.snapshot, overwrite_drift=True)
+    assert second.exit_code == 1 and len(fake.policies) == 1
+
+    fake.create_policies = real_create
+    assert_adopted_after_a_lost_recreate(fake, second, old_id)
+
+
+def test_a_recreate_saved_before_an_error_with_failed_recovery_is_adopted_not_duplicated():
+    from racpolicy.errors import ApiError
+
+    fake = FakeTenant()
+    first, _ = run(fake, {"no-pii": {}})
+    (old_id,) = fake.policies
+    del fake.policies[old_id]
+
+    real_create = fake.create_policies
+    real_list = fake.list_policies
+
+    def saved_then_error(items):
+        real_create(items)
+        raise ApiError("create failed after saving")
+
+    def failing_recovery(*, names=None, sources=None):
+        if names:
+            raise ApiError("recovery listing failed")
+        return real_list(names=names, sources=sources)
+
+    fake.create_policies = saved_then_error
+    fake.list_policies = failing_recovery
+    second, _ = run(fake, {"no-pii": {}}, on_disk=first.snapshot, overwrite_drift=True)
+    assert second.exit_code == 1 and len(fake.policies) == 1
+    assert second.snapshot.managed()["no-pii"].id == old_id
+
+    fake.create_policies = real_create
+    fake.list_policies = real_list
+    assert_adopted_after_a_lost_recreate(fake, second, old_id)

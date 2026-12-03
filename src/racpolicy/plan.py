@@ -216,6 +216,18 @@ def build_plan(
         if record is not None:
             current = live_by_id.get(record.id)
             if current is None:
+                # A previous create may have been saved without being recorded.
+                saved = [
+                    m
+                    for m in unmanaged_by_name.get(want.name.casefold(), [])
+                    if m.source is Source.CUSTOM and m.id not in claimed
+                ]
+                if len(saved) == 1 and saved[0].policy == want:
+                    claimed.add(saved[0].id)
+                    items.append(_adopt_item(key, want, saved[0]))
+                    # The old record's policy is gone; drop it so the key has one record.
+                    items.append(_removed_item(key, record, None))
+                    continue
                 items.append(_recreate_item(key, want, record))
                 continue
             claimed.add(current.id)
