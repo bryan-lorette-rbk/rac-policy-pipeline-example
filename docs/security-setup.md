@@ -32,9 +32,11 @@ that changes `src/` or `.github/`.
 If the tenant cannot issue a read-only service account, `dev-read` must not hold a
 credential that can write while it allows any branch. The control is restricting
 `dev-read`'s deployment branches to `main`; changing `plan.yml`'s trigger alone protects
-nothing, because a branch can put a `pull_request` trigger back. Restrict `dev-read`'s
-deployment branches to `main`, change `plan.yml`'s trigger to `workflow_dispatch` so the
-plan does not run on pull requests at all, and accept that `check.yml` then also runs only from
+nothing, because a branch can put a `pull_request` trigger back. So restrict the
+deployment branches to `main`, and also change `plan.yml`'s trigger to
+`workflow_dispatch` so the plan does not run on pull requests at all (this requires
+updating `test_triggers_are_exactly_the_documented_ones` in `tests/test_workflows.py`),
+and accept that `check.yml` then also runs only from
 `main`. Otherwise anyone who can push a branch could run either workflow from that branch
 with edited code and obtain a credential that can write.
 
@@ -56,20 +58,27 @@ Do not put the workflow's `GITHUB_TOKEN` (`github-actions[bot]`) on `main`'s byp
 any workflow on any branch can ask for a write token, so that would let anyone who can
 push a branch write to `main` without review.
 
-Choose one of these options instead. None of them has been verified against GitHub's
-current documentation, so check the one you pick and record the result in
-`docs/api-findings.md`:
+Instead, push the snapshot with a GitHub App token whose App is on `main`'s bypass list.
+This has not been verified against GitHub's current documentation, so check it and record
+the result in `docs/api-findings.md`. The conditions:
 
-- (a) Push with a GitHub App token whose App is on the bypass list, instead of
-  `GITHUB_TOKEN`. Store the App's private key only as a secret of the `dev-apply` and
-  `dev-force` environments, which allow `main` only, and never as a repository or
-  organisation secret; otherwise any branch could read it and push to `main`. The
-  `[skip ci]` in the snapshot commit message then matters, because pushes made with an
-  App token can trigger workflows.
-- (b) Commit the snapshot to a separate `state` branch instead of `main`. This needs code
-  changes, not only a setting: both apply workflows push to `main` today
-  (`git push origin HEAD:main`), and `tests/test_workflows.py` checks that commit step,
-  so both would have to change.
+- Store the App's private key only as a secret of the `dev-apply` and `dev-force`
+  environments, which allow `main` only, and never as a repository or organisation
+  secret; otherwise any branch could read it and push to `main`.
+- Install the App only on this repository, with repository contents write and no other
+  permission.
+- Keep `[skip ci]` in the snapshot commit message, because pushes made with an App token
+  can trigger workflows.
+
+This needs code changes, not only settings: an App-token step pinned to a full commit SHA
+in both apply workflows, the checkout and push steps changed to use that token instead of
+`GITHUB_TOKEN`, and `tests/test_workflows.py` updated to match (its checkout and
+commit-step tests). Until that is done, the apply workflows' push to a protected `main` is
+rejected and the job goes red; the snapshot recovers on the next successful run.
+
+Do not keep the snapshot on a branch that anyone who can push branches can write to. The
+snapshot decides which tenant policy each file manages and what counts as drift, so
+rewriting it can make apply overwrite a policy without `--overwrite-drift`.
 
 ## Code owners
 

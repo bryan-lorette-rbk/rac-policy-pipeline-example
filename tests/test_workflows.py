@@ -194,7 +194,10 @@ def test_plan_skips_pull_requests_from_forks():
 def test_plan_summary_indents_the_plan_instead_of_fencing_it():
     script = next(s["run"] for s in steps(ROOT / ".github/workflows/plan.yml")
                   if "GITHUB_STEP_SUMMARY" in s.get("run", ""))
-    assert "sed 's/^/    /' plan.txt" in script
+    assert r"s/\r/\\r/g" in script and "s/^/    /" in script
+    block = script[script.index("{"):script.index("GITHUB_STEP_SUMMARY")]
+    writers = [line.strip() for line in block.splitlines() if "plan.txt" in line]
+    assert len(writers) == 1 and writers[0].startswith("sed -e "), writers
     fences = [line for line in script.splitlines() if re.search(r"`{3,}", line)]
     assert not fences, f"plan text can close a fence: {fences}"
 

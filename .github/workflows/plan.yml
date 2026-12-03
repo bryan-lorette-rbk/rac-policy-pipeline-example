@@ -33,5 +33,5 @@ jobs:
           {
             echo '### Policy plan'
             echo ''
-            sed 's/^/    /' plan.txt
+            sed -e 's/\r/\\r/g' -e 's/^/    /' plan.txt
           } >> "$GITHUB_STEP_SUMMARY"
