@@ -4638,6 +4638,29 @@ def test_of_filters_by_action():
     assert [i.key for i in plan.of(Action.CREATE)] == ["a"]
     assert plan.of(Action.RECREATE) == []
     assert [i.key for i in plan.of(Action.REFRESH)] == ["gone"]
+
+
+@pytest.mark.parametrize("keys", [["no-pii"], []], ids=["file-present", "file-gone"])
+def test_a_managed_record_whose_live_policy_is_built_in_is_an_error(keys):
+    # Built-ins are never planned. Without this guard a hand-edited or corrupt snapshot
+    # that points a key at a built-in's ID planned an UPDATE or a DELETE of that built-in.
+    desired = {key: want() for key in keys}
+    built_in = live(source="BUILT_IN", naturalLanguageRule=None)
+    with pytest.raises(ConfigError, match="built-in"):
+        build_plan(desired, [built_in], snap(managed()))
+
+
+def test_a_precomposed_file_name_does_not_adopt_a_decomposed_live_name():
+    # Known gap, carried to the final review: names are matched with casefold() and no
+    # Unicode normalization, so a precomposed e-acute (U+00E9) and an e followed by a
+    # combining acute accent (U+0301) compare as different names. The file is planned
+    # as a CREATE, not an ADOPT, which would create a duplicate policy. This test
+    # documents current behavior; it is not the desired behavior. The escapes keep an
+    # editor that normalizes text from silently making the two names identical.
+    precomposed, decomposed = "Caf\u00e9", "Cafe\u0301"
+    assert precomposed != decomposed
+    plan = build_plan({"cafe": want(name=precomposed)}, [live(name=decomposed)], None)
+    assert only_item(plan).action is Action.CREATE
 ```
 
 - [ ] **Step 2: Run them and confirm they fail**
@@ -4834,6 +4857,13 @@ def build_plan(
     managed = snapshot.managed() if snapshot else {}
     managed_ids = {record.id for record in managed.values()}
     live_by_id = {item.id: item for item in live}
+    for key, record in managed.items():
+        found = live_by_id.get(record.id)
+        if found is not None and found.source is Source.BUILT_IN:
+            raise ConfigError(
+                f"{key}: the snapshot manages {record.id}, but that policy is built-in "
+                "in the tenant; built-ins are never planned, so check the snapshot"
+            )
     unmanaged_by_name: dict[str, list[LivePolicy]] = defaultdict(list)
     for item in live:
         if item.id not in managed_ids:
