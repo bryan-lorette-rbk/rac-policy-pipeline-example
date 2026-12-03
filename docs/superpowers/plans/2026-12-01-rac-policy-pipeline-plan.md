@@ -4207,6 +4207,23 @@ def test_a_delete_is_a_weakening_that_explains_what_happens():
     assert "archive" in flag.detail and "no restore" in flag.detail
 
 
+
+
+def test_rule_flags_carry_before_and_after_as_separate_texts():
+    old = "intro\nafter:\nsecret old tail"
+    flags = flags_for_change(
+        make(rule={"instructions": old}), make(rule={"instructions": "new"})
+    )
+    flag = next(f for f in flags if f.kind is FlagKind.RULE_CHANGED)
+    assert flag.before == old
+    assert flag.after == "new"
+
+
+def test_a_non_rule_flag_has_no_before_or_after():
+    flag = delete_flag()
+    assert flag.before is None and flag.after is None
+    status = flags_for_change(make(status="ACTIVE"), make(status="INACTIVE"))[0]
+    assert status.before is None and status.after is None
 ```
 
 - [ ] **Step 2: Run them and confirm they fail**
@@ -4251,6 +4268,8 @@ class Flag:
     kind: FlagKind
     field: str
     detail: str
+    before: str | None = None
+    after: str | None = None
 
 
 def _sorted(flags: list[Flag]) -> list[Flag]:
@@ -4310,7 +4329,7 @@ def _rule_text(rule: CanonRule | None) -> dict[str, str]:
     return text
 
 
-def _rule_flags(before: CanonRule | None, after: CanonRule | None) -> list[Flag]:
+def rule_flags(before: CanonRule | None, after: CanonRule | None) -> list[Flag]:
     """One flag per changed rule field, each with the full text before and after."""
     old, new = _rule_text(before), _rule_text(after)
     return [
@@ -4318,6 +4337,8 @@ def _rule_flags(before: CanonRule | None, after: CanonRule | None) -> list[Flag]
             FlagKind.RULE_CHANGED,
             name,
             f"before:\n{old.get(name, '')}\nafter:\n{new[name]}",
+            before=old.get(name, ""),
+            after=new[name],
         )
         for name in new
         if old.get(name, "") != new[name]
@@ -4352,13 +4373,13 @@ def flags_for_change(before: CanonPolicy, after: CanonPolicy) -> list[Flag]:
         flags.append(Flag(FlagKind.WEAKENING, "categories", detail))
     flags += _scope_flags("agents", before.scope.agents, after.scope.agents)
     flags += _scope_flags("tools", before.scope.tools, after.scope.tools)
-    flags += _rule_flags(before.rule, after.rule)
+    flags += rule_flags(before.rule, after.rule)
     return _sorted(flags)
 
 
 def flags_for_create(policy: CanonPolicy) -> list[Flag]:
     """A new policy has nothing to compare. Show its rule, and flag it if it can interrupt."""
-    flags = _rule_flags(None, policy.rule)
+    flags = rule_flags(None, policy.rule)
     if policy.status is Status.ACTIVE and policy.enforcement is not Enforcement.MONITOR:
         detail = f"created ACTIVE with {policy.enforcement.value}"
         flags.append(Flag(FlagKind.ESCALATION, "enforcement", detail))
@@ -5063,7 +5084,7 @@ def test_a_delete_shows_tenant_side_changes_next_to_it():
     live = [live_from_api(api_node(status="ACTIVE"))]
     text = render_plan(build_plan({}, live, snap))
     assert "changed in the tenant" in text
-    assert "status" in text
+    assert "    status: INACTIVE -> ACTIVE" in text
 
 
 def test_unmanaged_policies_are_listed_with_a_note():
@@ -5094,6 +5115,69 @@ def test_diff_lines_cover_changed_fields_only():
 def test_diff_lines_for_a_create_list_the_settings():
     joined = "\n".join(diff_lines(None, want()))
     assert "status: INACTIVE" in joined and "enforcement: MONITOR" in joined
+
+
+HEADER = "changed in the tenant since last applied:"
+
+
+def _nl_rule(text):
+    return {
+        "instructions": text,
+        "definitions": None,
+        "safe": None,
+        "violates": None,
+        "examples": [],
+    }
+
+
+def _live_rule(text):
+    return live_from_api(api_node(naturalLanguageRule=_nl_rule(text)))
+
+
+def test_a_delete_shows_tenant_side_rule_edits_under_the_header():
+    snap = managed()
+    plan = build_plan({}, [_live_rule("Flag nothing.")], snap)
+    text = render_plan(plan)
+    block = text.split("DELETE no-pii")[1].split("\n\n")[0]
+    assert HEADER in block
+    assert not block.rstrip().endswith(HEADER)
+    assert text.index(HEADER) < text.index("- Flag prompts that contain personal data.")
+    assert text.index(HEADER) < text.index("+ Flag nothing.")
+
+
+def test_a_drifted_update_shows_tenant_side_rule_edits_under_the_header():
+    snap = managed()
+    plan = build_plan({"no-pii": want(severity="LOW")}, [_live_rule("Flag nothing.")], snap)
+    text = render_plan(plan)
+    assert "[both changed]" in text
+    assert text.index(HEADER) < text.index("- Flag prompts that contain personal data.")
+    assert text.index(HEADER) < text.index("+ Flag nothing.")
+
+
+def test_rule_text_with_an_after_line_is_not_split_in_the_wrong_place():
+    snap = managed(naturalLanguageRule=_nl_rule("intro\nafter:\nsecret old tail"))
+    live = [_live_rule("intro\nafter:\nsecret old tail")]
+    text = render_plan(build_plan({"no-pii": want(rule={"instructions": "new"})}, live, snap))
+    for line in ("      - intro", "      - after:", "      - secret old tail", "      + new"):
+        assert line in text
+    assert "      + secret old tail" not in text
+
+
+def test_a_tenant_header_is_always_followed_by_a_deeper_line():
+    snap = managed()
+    plans = [
+        build_plan({}, [_live_rule("Flag nothing.")], snap),
+        build_plan({}, [live_from_api(api_node(status="ACTIVE"))], snap),
+        build_plan({"no-pii": want(severity="LOW")}, [_live_rule("Flag nothing.")], snap),
+        build_plan({"no-pii": want()}, [live_from_api(api_node(enforcementType="BLOCK"))], snap),
+    ]
+    for plan in plans:
+        lines = render_plan(plan).split("\n")
+        for i, line in enumerate(lines):
+            if line.strip() == HEADER:
+                indent = len(line) - len(line.lstrip())
+                nxt = lines[i + 1]
+                assert len(nxt) - len(nxt.lstrip()) > indent
 ```
 
 - [ ] **Step 2: Run them and confirm they fail**
@@ -5110,7 +5194,7 @@ from collections import Counter
 from collections.abc import Mapping
 
 from racpolicy.canon import CanonPolicy, CanonScope, CanonTarget
-from racpolicy.flags import FlagKind
+from racpolicy.flags import FlagKind, rule_flags
 from racpolicy.plan import Action, Origin, Plan, PlanItem
 
 _NOUN = {
@@ -5209,16 +5293,15 @@ def _flag_lines(items: list[PlanItem]) -> list[str]:
         for key, flag in flagged:
             if kind is FlagKind.RULE_CHANGED:
                 lines.append(f"  {key} {flag.field}")
-                lines += _rule_block(flag.detail)
+                lines += _rule_block(flag.before or "", flag.after or "")
             else:
                 lines.append(f"  {kind.value} {key} {flag.field}: {flag.detail}")
         lines.append("")
     return lines
 
 
-def _rule_block(detail: str) -> list[str]:
+def _rule_block(before: str, after: str) -> list[str]:
     """Show a rule change as removed and added text, never cut off."""
-    before, _, after = detail.removeprefix("before:\n").partition("\nafter:\n")
     lines = [f"      - {line}" for line in before.split("\n")] if before else []
     lines += [f"      + {line}" for line in after.split("\n")] if after else []
     return lines
@@ -5227,9 +5310,13 @@ def _rule_block(detail: str) -> list[str]:
 def _tenant_changes(item: PlanItem) -> list[str]:
     if item.live is None or item.baseline is None or item.live == item.baseline:
         return []
-    return ["changed in the tenant since last applied:"] + [
-        f"    {line}" for line in diff_lines(item.baseline, item.live)
-    ]
+    body = [f"    {line}" for line in diff_lines(item.baseline, item.live)]
+    for flag in rule_flags(item.baseline.rule, item.live.rule):
+        body.append(f"    {flag.field}")
+        body += [f"    {line}" for line in _rule_block(flag.before or "", flag.after or "")]
+    if not body:
+        return []
+    return ["changed in the tenant since last applied:"] + body
 
 
 def _item_lines(item: PlanItem, agents: Mapping[str, str], tools: Mapping[str, str]) -> list[str]:
