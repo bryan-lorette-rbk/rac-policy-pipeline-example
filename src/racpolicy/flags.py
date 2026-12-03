@@ -32,6 +32,8 @@ class Flag:
     kind: FlagKind
     field: str
     detail: str
+    before: str | None = None
+    after: str | None = None
 
 
 def _sorted(flags: list[Flag]) -> list[Flag]:
@@ -91,7 +93,7 @@ def _rule_text(rule: CanonRule | None) -> dict[str, str]:
     return text
 
 
-def _rule_flags(before: CanonRule | None, after: CanonRule | None) -> list[Flag]:
+def rule_flags(before: CanonRule | None, after: CanonRule | None) -> list[Flag]:
     """One flag per changed rule field, each with the full text before and after."""
     old, new = _rule_text(before), _rule_text(after)
     return [
@@ -99,6 +101,8 @@ def _rule_flags(before: CanonRule | None, after: CanonRule | None) -> list[Flag]
             FlagKind.RULE_CHANGED,
             name,
             f"before:\n{old.get(name, '')}\nafter:\n{new[name]}",
+            before=old.get(name, ""),
+            after=new[name],
         )
         for name in new
         if old.get(name, "") != new[name]
@@ -133,13 +137,13 @@ def flags_for_change(before: CanonPolicy, after: CanonPolicy) -> list[Flag]:
         flags.append(Flag(FlagKind.WEAKENING, "categories", detail))
     flags += _scope_flags("agents", before.scope.agents, after.scope.agents)
     flags += _scope_flags("tools", before.scope.tools, after.scope.tools)
-    flags += _rule_flags(before.rule, after.rule)
+    flags += rule_flags(before.rule, after.rule)
     return _sorted(flags)
 
 
 def flags_for_create(policy: CanonPolicy) -> list[Flag]:
     """A new policy has nothing to compare. Show its rule, and flag it if it can interrupt."""
-    flags = _rule_flags(None, policy.rule)
+    flags = rule_flags(None, policy.rule)
     if policy.status is Status.ACTIVE and policy.enforcement is not Enforcement.MONITOR:
         detail = f"created ACTIVE with {policy.enforcement.value}"
         flags.append(Flag(FlagKind.ESCALATION, "enforcement", detail))

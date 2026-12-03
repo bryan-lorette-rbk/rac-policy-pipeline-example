@@ -4,7 +4,7 @@ from collections import Counter
 from collections.abc import Mapping
 
 from racpolicy.canon import CanonPolicy, CanonScope, CanonTarget
-from racpolicy.flags import FlagKind
+from racpolicy.flags import FlagKind, rule_flags
 from racpolicy.plan import Action, Origin, Plan, PlanItem
 
 _NOUN = {
@@ -103,16 +103,15 @@ def _flag_lines(items: list[PlanItem]) -> list[str]:
         for key, flag in flagged:
             if kind is FlagKind.RULE_CHANGED:
                 lines.append(f"  {key} {flag.field}")
-                lines += _rule_block(flag.detail)
+                lines += _rule_block(flag.before or "", flag.after or "")
             else:
                 lines.append(f"  {kind.value} {key} {flag.field}: {flag.detail}")
         lines.append("")
     return lines
 
 
-def _rule_block(detail: str) -> list[str]:
+def _rule_block(before: str, after: str) -> list[str]:
     """Show a rule change as removed and added text, never cut off."""
-    before, _, after = detail.removeprefix("before:\n").partition("\nafter:\n")
     lines = [f"      - {line}" for line in before.split("\n")] if before else []
     lines += [f"      + {line}" for line in after.split("\n")] if after else []
     return lines
@@ -121,9 +120,13 @@ def _rule_block(detail: str) -> list[str]:
 def _tenant_changes(item: PlanItem) -> list[str]:
     if item.live is None or item.baseline is None or item.live == item.baseline:
         return []
-    return ["changed in the tenant since last applied:"] + [
-        f"    {line}" for line in diff_lines(item.baseline, item.live)
-    ]
+    body = [f"    {line}" for line in diff_lines(item.baseline, item.live)]
+    for flag in rule_flags(item.baseline.rule, item.live.rule):
+        body.append(f"    {flag.field}")
+        body += [f"    {line}" for line in _rule_block(flag.before or "", flag.after or "")]
+    if not body:
+        return []
+    return ["changed in the tenant since last applied:"] + body
 
 
 def _item_lines(item: PlanItem, agents: Mapping[str, str], tools: Mapping[str, str]) -> list[str]:

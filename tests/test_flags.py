@@ -202,3 +202,20 @@ def test_a_delete_is_a_weakening_that_explains_what_happens():
     assert "archive" in flag.detail and "no restore" in flag.detail
 
 
+
+
+def test_rule_flags_carry_before_and_after_as_separate_texts():
+    old = "intro\nafter:\nsecret old tail"
+    flags = flags_for_change(
+        make(rule={"instructions": old}), make(rule={"instructions": "new"})
+    )
+    flag = next(f for f in flags if f.kind is FlagKind.RULE_CHANGED)
+    assert flag.before == old
+    assert flag.after == "new"
+
+
+def test_a_non_rule_flag_has_no_before_or_after():
+    flag = delete_flag()
+    assert flag.before is None and flag.after is None
+    status = flags_for_change(make(status="ACTIVE"), make(status="INACTIVE"))[0]
+    assert status.before is None and status.after is None

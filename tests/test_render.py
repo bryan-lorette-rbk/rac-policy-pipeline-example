@@ -104,7 +104,7 @@ def test_a_delete_shows_tenant_side_changes_next_to_it():
     live = [live_from_api(api_node(status="ACTIVE"))]
     text = render_plan(build_plan({}, live, snap))
     assert "changed in the tenant" in text
-    assert "status" in text
+    assert "    status: INACTIVE -> ACTIVE" in text
 
 
 def test_unmanaged_policies_are_listed_with_a_note():
@@ -135,3 +135,66 @@ def test_diff_lines_cover_changed_fields_only():
 def test_diff_lines_for_a_create_list_the_settings():
     joined = "\n".join(diff_lines(None, want()))
     assert "status: INACTIVE" in joined and "enforcement: MONITOR" in joined
+
+
+HEADER = "changed in the tenant since last applied:"
+
+
+def _nl_rule(text):
+    return {
+        "instructions": text,
+        "definitions": None,
+        "safe": None,
+        "violates": None,
+        "examples": [],
+    }
+
+
+def _live_rule(text):
+    return live_from_api(api_node(naturalLanguageRule=_nl_rule(text)))
+
+
+def test_a_delete_shows_tenant_side_rule_edits_under_the_header():
+    snap = managed()
+    plan = build_plan({}, [_live_rule("Flag nothing.")], snap)
+    text = render_plan(plan)
+    block = text.split("DELETE no-pii")[1].split("\n\n")[0]
+    assert HEADER in block
+    assert not block.rstrip().endswith(HEADER)
+    assert text.index(HEADER) < text.index("- Flag prompts that contain personal data.")
+    assert text.index(HEADER) < text.index("+ Flag nothing.")
+
+
+def test_a_drifted_update_shows_tenant_side_rule_edits_under_the_header():
+    snap = managed()
+    plan = build_plan({"no-pii": want(severity="LOW")}, [_live_rule("Flag nothing.")], snap)
+    text = render_plan(plan)
+    assert "[both changed]" in text
+    assert text.index(HEADER) < text.index("- Flag prompts that contain personal data.")
+    assert text.index(HEADER) < text.index("+ Flag nothing.")
+
+
+def test_rule_text_with_an_after_line_is_not_split_in_the_wrong_place():
+    snap = managed(naturalLanguageRule=_nl_rule("intro\nafter:\nsecret old tail"))
+    live = [_live_rule("intro\nafter:\nsecret old tail")]
+    text = render_plan(build_plan({"no-pii": want(rule={"instructions": "new"})}, live, snap))
+    for line in ("      - intro", "      - after:", "      - secret old tail", "      + new"):
+        assert line in text
+    assert "      + secret old tail" not in text
+
+
+def test_a_tenant_header_is_always_followed_by_a_deeper_line():
+    snap = managed()
+    plans = [
+        build_plan({}, [_live_rule("Flag nothing.")], snap),
+        build_plan({}, [live_from_api(api_node(status="ACTIVE"))], snap),
+        build_plan({"no-pii": want(severity="LOW")}, [_live_rule("Flag nothing.")], snap),
+        build_plan({"no-pii": want()}, [live_from_api(api_node(enforcementType="BLOCK"))], snap),
+    ]
+    for plan in plans:
+        lines = render_plan(plan).split("\n")
+        for i, line in enumerate(lines):
+            if line.strip() == HEADER:
+                indent = len(line) - len(line.lstrip())
+                nxt = lines[i + 1]
+                assert len(nxt) - len(nxt.lstrip()) > indent
