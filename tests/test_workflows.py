@@ -168,6 +168,35 @@ def test_the_exit_code_of_apply_is_what_makes_the_job_red():
             assert order.index("apply") < len(order) - 1
 
 
+def test_the_snapshot_commit_stages_only_state_and_never_everything():
+    for name in ("apply.yml", "apply-force.yml"):
+        for _, job in jobs(ROOT / ".github/workflows" / name):
+            commit = [s for s in job["steps"] if "git push" in s.get("run", "")]
+            script = commit[0]["run"]
+            lines = [line.strip() for line in script.splitlines()]
+            adds = [line for line in lines if line.startswith("git add")]
+            assert adds == ["git add state/"], f"{name}: {adds}"
+            for banned in ("commit -a", "commit --all", "add --all", "add -A", "add ."):
+                assert banned not in script, f"{name}: {banned}"
+
+
+def test_apply_push_trigger_has_only_a_branch_filter():
+    assert set(workflow("apply.yml")["triggers"]["push"]) == {"branches"}
+
+
+def test_plan_skips_pull_requests_from_forks():
+    job = workflow("plan.yml")["jobs"]["plan"]
+    assert job["if"] == "github.event.pull_request.head.repo.full_name == github.repository"
+
+
+def test_plan_summary_uses_a_four_backtick_fence():
+    script = next(s["run"] for s in steps(ROOT / ".github/workflows/plan.yml")
+                  if "GITHUB_STEP_SUMMARY" in s.get("run", ""))
+    assert "````" in script
+    message = "a three-backtick fence can be closed by plan text"
+    assert not re.search(r"(?<!`)```(?!`)", script), message
+
+
 def test_codeowners_covers_the_security_relevant_paths():
     owners = (ROOT / ".github" / "CODEOWNERS").read_text()
     for path in ("/policies/", "/state/", "/environments/", "/src/", "/.github/"):

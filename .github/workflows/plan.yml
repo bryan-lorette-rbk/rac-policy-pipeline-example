@@ -32,7 +32,7 @@ jobs:
           python -m racpolicy plan --env dev | tee plan.txt
           {
             echo '### Policy plan'
-            echo '```'
+            echo '````'
             cat plan.txt
-            echo '```'
+            echo '````'
           } >> "$GITHUB_STEP_SUMMARY"

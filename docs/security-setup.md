@@ -16,10 +16,21 @@ Create three environments in the repository settings.
 | `dev-force` | `apply-force.yml` | the same two names, for the write service account | `main` only | at least one required reviewer |
 
 Why: a pull request can edit a workflow or `src/`, and `plan.yml` runs that edited code
-with `dev-read`'s secrets. The read-only account limits what it can reach. The write
-secrets are only released to runs of `main`, so a branch with an edited workflow cannot
-read them. If the tenant cannot issue a read-only service account (`docs/api-findings.md`
-item 9), do not run `plan.yml` on pull requests: change its trigger to `workflow_dispatch`.
+with `dev-read`'s secrets. The write secrets are only released to runs of `main`, so a
+branch with an edited workflow cannot read them.
+
+If the tenant can issue a read-only service account (`docs/api-findings.md` item 9), put
+it in `dev-read`. Even then, assume that any contributor who can push a branch or open a
+same-repo pull request can read every policy in the tenant, because their edited code
+runs with `dev-read`'s secrets. Treat the plan summary as untrusted for any pull request
+that changes `src/` or `.github/`.
+
+If the tenant cannot issue a read-only service account, `dev-read` must not hold a
+credential that can write while it allows any branch. Restrict `dev-read`'s deployment
+branches to `main`, change `plan.yml`'s trigger to `workflow_dispatch` so the plan does
+not run on pull requests at all, and accept that `check.yml` then also runs only from
+`main`. Otherwise anyone who can push a branch could run either workflow from that branch
+with edited code and obtain a credential that can write.
 
 Use separate service accounts for dev and prod, and give each only the permissions
 listed in `docs/permissions.md`.
@@ -28,10 +39,21 @@ listed in `docs/permissions.md`.
 
 - Require a pull request before merging.
 - Require approval from a code owner, and from someone other than the last person to push.
-- Do not allow administrators to bypass, except for the account that pushes the snapshot.
-- Allow the snapshot bot (`racpolicy-bot`) to push. `apply.yml` and `apply-force.yml` commit
-  `state/` straight to `main`. If your organisation does not allow a bypass for one bot,
-  point those workflows at a `state` branch instead and say so in `docs/api-findings.md`.
+- Do not allow administrators to bypass.
+
+`apply.yml` and `apply-force.yml` commit `state/` straight to `main`. The push is
+authenticated by the workflow's `GITHUB_TOKEN`, which GitHub shows as
+`github-actions[bot]`. `racpolicy-bot` is only the commit author name the workflow sets;
+it is not an account and cannot be added to a bypass list. Choose one of these options.
+None of them has been verified against GitHub's current documentation, so check the one
+you pick and record the result in `docs/api-findings.md`:
+
+- (a) A repository ruleset on `main` whose bypass list allows the `GITHUB_TOKEN` actor,
+  if GitHub allows that for your organisation.
+- (b) Push with a GitHub App token whose App is on the bypass list, instead of
+  `GITHUB_TOKEN`. The `[skip ci]` in the snapshot commit message then matters, because
+  pushes made with an App token can trigger workflows.
+- (c) Commit the snapshot to a separate `state` branch instead of `main`.
 
 ## Code owners
 
