@@ -6880,12 +6880,16 @@ from racpolicy.cli import app, open_client
 from racpolicy.loader import load_environment, snapshot_path
 from racpolicy.snapshot import load_snapshot
 from tests.helpers import write_policy
+from tests.integration_gate import enabled
 
 pytestmark = [
     pytest.mark.integration,
     pytest.mark.skipif(
-        not (os.environ.get("RAC_INTEGRATION") and os.environ.get("RAC_DEV_TENANT")),
-        reason="set RAC_INTEGRATION=1, RAC_DEV_TENANT, RAC_DEV_CLIENT_ID, RAC_DEV_CLIENT_SECRET",
+        not enabled(os.environ),
+        reason=(
+            "set RAC_INTEGRATION=1 (exactly) and "
+            "RAC_DEV_TENANT, RAC_DEV_CLIENT_ID, RAC_DEV_CLIENT_SECRET"
+        ),
     ),
 ]
 
@@ -6909,10 +6913,16 @@ def test_create_drift_restore_delete(tmp_path):
     def cli(*args):
         return runner.invoke(app, [*args, "--env", "dev", "--root", str(tmp_path)])
 
+    config = load_environment(tmp_path, "dev")
+    with open_client(config) as client:
+        if client.list_policies(names=[name]):
+            pytest.fail(f"a policy named {name!r} already exists in the tenant; refusing to run")
+
     try:
         created = cli("apply", "--yes")
         assert created.exit_code == 0, created.output
-        assert cli("check").exit_code == 0
+        clean = cli("check")
+        assert clean.exit_code == 0, clean.output
 
         config = load_environment(tmp_path, "dev")
         record = load_snapshot(snapshot_path(tmp_path, "dev"), config.tenant).managed()["it-policy"]
@@ -6929,10 +6939,86 @@ def test_create_drift_restore_delete(tmp_path):
 
         restored = cli("apply", "--yes", "--overwrite-drift")
         assert restored.exit_code == 0, restored.output
-        assert cli("check").exit_code == 0
+        settled = cli("check")
+        assert settled.exit_code == 0, settled.output
     finally:
         shutil.rmtree(tmp_path / "policies" / "it-policy", ignore_errors=True)
-        cli("apply", "--yes", "--allow-delete")
+        cleanup = cli("apply", "--yes", "--allow-delete")
+        problems = []
+        if cleanup.exit_code != 0:
+            problems.append(f"cleanup apply exited {cleanup.exit_code}")
+        try:
+            with open_client(config) as client:
+                leftovers = client.list_policies(names=[name], sources=["CUSTOM"])
+            if leftovers:
+                problems.append(f"{len(leftovers)} policy still listed after cleanup")
+        except Exception as error:
+            problems.append(f"the leftover lookup itself failed with {type(error).__name__}")
+        if problems:
+            pytest.fail(
+                f"the throwaway policy {name!r} may still be live: {'; '.join(problems)}; "
+                f"archive it by hand in the Rubrik UI.\ncleanup output:\n{cleanup.output}"
+            )
+```
+
+The live-tenant test only runs when all four variables are deliberately set. The gate that decides that lives in its own small module, with a unit test that is not skipped, so the rule is pinned even when no tenant is available. Create both files:
+
+```python file=tests/integration_gate.py
+"""The one place that decides whether the live-tenant test may run."""
+
+from collections.abc import Mapping
+
+REQUIRED = ("RAC_DEV_TENANT", "RAC_DEV_CLIENT_ID", "RAC_DEV_CLIENT_SECRET")
+
+
+def enabled(env: Mapping[str, str]) -> bool:
+    """True only when RAC_INTEGRATION is exactly 1 and all three tenant variables hold a value."""
+    if env.get("RAC_INTEGRATION") != "1":
+        return False
+    return all((env.get(name) or "").strip() for name in REQUIRED)
+```
+
+```python file=tests/test_integration_gate.py
+from collections import UserDict
+
+import pytest
+
+from tests.integration_gate import REQUIRED, enabled
+
+
+def full_env(**overrides):
+    env = {
+        "RAC_INTEGRATION": "1",
+        "RAC_DEV_TENANT": "dev.example.invalid",
+        "RAC_DEV_CLIENT_ID": "client-id",
+        "RAC_DEV_CLIENT_SECRET": "client-secret",
+    }
+    env.update(overrides)
+    return {key: value for key, value in env.items() if value is not None}
+
+
+def test_valid_env_is_enabled():
+    assert enabled(full_env()) is True
+
+
+@pytest.mark.parametrize("value", [None, "", "0", "true", "yes", "01", " 1"])
+def test_integration_flag_must_be_exactly_one(value):
+    assert enabled(full_env(RAC_INTEGRATION=value)) is False
+
+
+@pytest.mark.parametrize("name", REQUIRED)
+@pytest.mark.parametrize("value", [None, "", "   "])
+def test_each_required_variable_must_hold_a_value(name, value):
+    assert enabled(full_env(**{name: value})) is False
+
+
+def test_unrelated_variables_do_not_matter():
+    assert enabled(full_env(PATH="/usr/bin", HOME="/home/x")) is True
+
+
+def test_any_mapping_works():
+    assert enabled(UserDict(full_env())) is True
+    assert enabled({}) is False
 ```
 
 - [ ] **Step 2: Confirm it is collected and skipped without credentials**
@@ -6956,7 +7042,7 @@ Run: `python -m pytest -q && ruff check src tests scripts`
 Expected: all pass (one skipped), `All checks passed!`
 
 ```bash
-git add tests/test_integration.py
+git add tests/test_integration.py tests/integration_gate.py tests/test_integration_gate.py
 git commit -m "Add the opt-in integration test against the dev tenant"
 ```
 
