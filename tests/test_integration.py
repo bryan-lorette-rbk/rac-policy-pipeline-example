@@ -10,12 +10,16 @@ from racpolicy.cli import app, open_client
 from racpolicy.loader import load_environment, snapshot_path
 from racpolicy.snapshot import load_snapshot
 from tests.helpers import write_policy
+from tests.integration_gate import enabled
 
 pytestmark = [
     pytest.mark.integration,
     pytest.mark.skipif(
-        not (os.environ.get("RAC_INTEGRATION") and os.environ.get("RAC_DEV_TENANT")),
-        reason="set RAC_INTEGRATION=1, RAC_DEV_TENANT, RAC_DEV_CLIENT_ID, RAC_DEV_CLIENT_SECRET",
+        not enabled(os.environ),
+        reason=(
+            "set RAC_INTEGRATION=1 (exactly) and "
+            "RAC_DEV_TENANT, RAC_DEV_CLIENT_ID, RAC_DEV_CLIENT_SECRET"
+        ),
     ),
 ]
 
@@ -39,10 +43,16 @@ def test_create_drift_restore_delete(tmp_path):
     def cli(*args):
         return runner.invoke(app, [*args, "--env", "dev", "--root", str(tmp_path)])
 
+    config = load_environment(tmp_path, "dev")
+    with open_client(config) as client:
+        if client.list_policies(names=[name]):
+            pytest.fail(f"a policy named {name!r} already exists in the tenant; refusing to run")
+
     try:
         created = cli("apply", "--yes")
         assert created.exit_code == 0, created.output
-        assert cli("check").exit_code == 0
+        clean = cli("check")
+        assert clean.exit_code == 0, clean.output
 
         config = load_environment(tmp_path, "dev")
         record = load_snapshot(snapshot_path(tmp_path, "dev"), config.tenant).managed()["it-policy"]
@@ -59,7 +69,23 @@ def test_create_drift_restore_delete(tmp_path):
 
         restored = cli("apply", "--yes", "--overwrite-drift")
         assert restored.exit_code == 0, restored.output
-        assert cli("check").exit_code == 0
+        settled = cli("check")
+        assert settled.exit_code == 0, settled.output
     finally:
         shutil.rmtree(tmp_path / "policies" / "it-policy", ignore_errors=True)
-        cli("apply", "--yes", "--allow-delete")
+        cleanup = cli("apply", "--yes", "--allow-delete")
+        problems = []
+        if cleanup.exit_code != 0:
+            problems.append(f"cleanup apply exited {cleanup.exit_code}")
+        try:
+            with open_client(config) as client:
+                leftovers = client.list_policies(names=[name], sources=["CUSTOM"])
+            if leftovers:
+                problems.append(f"{len(leftovers)} policy still listed after cleanup")
+        except Exception as error:
+            problems.append(f"the leftover lookup itself failed with {type(error).__name__}")
+        if problems:
+            pytest.fail(
+                f"the throwaway policy {name!r} may still be live: {'; '.join(problems)}; "
+                f"archive it by hand in the Rubrik UI.\ncleanup output:\n{cleanup.output}"
+            )
