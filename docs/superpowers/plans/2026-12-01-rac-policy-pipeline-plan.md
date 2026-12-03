@@ -4682,6 +4682,38 @@ def test_a_precomposed_file_name_does_not_adopt_a_decomposed_live_name():
     assert precomposed != decomposed
     plan = build_plan({"cafe": want(name=precomposed)}, [live(name=decomposed)], None)
     assert only_item(plan).action is Action.CREATE
+
+
+def test_a_vanished_policy_adopts_a_same_named_custom_policy_with_equal_settings():
+    # A previous recreate may have been saved without being recorded.
+    saved = live(id=ID2)
+    plan = build_plan({"no-pii": want()}, [saved], snap(managed()))
+    adopt, refresh = plan.items
+    assert adopt.action is Action.ADOPT
+    assert adopt.policy_id == ID2 and not adopt.needs_overwrite
+    assert refresh.action is Action.REFRESH and refresh.key == "no-pii"
+    assert refresh.want is None and refresh.policy_id == ID1
+    assert plan.pending() == [adopt] and plan.has_changes()
+
+
+def test_a_vanished_policy_with_a_same_named_policy_that_differs_stays_a_recreate():
+    other = live(id=ID2, severity="LOW")
+    plan = build_plan({"no-pii": want()}, [other], snap(managed()))
+    item = only_item(plan)
+    assert item.action is Action.RECREATE and item.needs_overwrite
+    assert [u.id for u in plan.unmanaged] == [ID2]
+
+
+def test_a_vanished_policy_with_two_equal_same_named_policies_stays_a_recreate():
+    twins = [live(id=ID2), live(id=ID3)]
+    item = only_item(build_plan({"no-pii": want()}, twins, snap(managed())))
+    assert item.action is Action.RECREATE and item.needs_overwrite
+
+
+def test_a_vanished_policy_never_adopts_a_same_named_built_in():
+    built_in = live(id=ID2, source="BUILT_IN", naturalLanguageRule=None)
+    item = only_item(build_plan({"no-pii": want()}, [built_in], snap(managed())))
+    assert item.action is Action.RECREATE and item.needs_overwrite
 ```
 
 - [ ] **Step 2: Run them and confirm they fail**
@@ -4910,6 +4942,18 @@ def build_plan(
         if record is not None:
             current = live_by_id.get(record.id)
             if current is None:
+                # A previous create may have been saved without being recorded.
+                saved = [
+                    m
+                    for m in unmanaged_by_name.get(want.name.casefold(), [])
+                    if m.source is Source.CUSTOM and m.id not in claimed
+                ]
+                if len(saved) == 1 and saved[0].policy == want:
+                    claimed.add(saved[0].id)
+                    items.append(_adopt_item(key, want, saved[0]))
+                    # The old record's policy is gone; drop it so the key has one record.
+                    items.append(_removed_item(key, record, None))
+                    continue
                 items.append(_recreate_item(key, want, record))
                 continue
             claimed.add(current.id)
@@ -5867,6 +5911,89 @@ def test_scope_names_are_recorded_for_readability():
     assert record.scope_names.agents == {A1: "Finance Assistant"}
     assert record.baseline_scope_names.agents == {A1: "Finance Assistant"}
     assert fake.policies[record.id]["scope"]["agents"] == {"mode": "ONLY", "ids": [A1]}
+
+
+def test_recovery_does_not_claim_one_saved_policy_for_two_items_with_the_same_name():
+    fake = FakeTenant()
+    fake.fail_create_after = {1: 1}
+    result, _ = run(fake, {"a": {"name": "Same"}, "b": {"name": "Same"}})
+    assert result.exit_code == 1
+    assert len(fake.policies) == 1
+    assert result.snapshot.managed() == {}
+    assert [o.ok for o in result.outcomes] == [False, False]
+
+
+def assert_no_duplicate_keys(saved):
+    for snapshot in saved:
+        Snapshot.model_validate(snapshot.model_dump())
+        keys = [r.key for r in snapshot.policies if r.key]
+        assert len(keys) == len(set(keys)), keys
+
+
+def assert_adopted_after_a_lost_recreate(fake, second, old_id):
+    creates_before = list(fake.create_batches)
+    third, saved = run(fake, {"no-pii": {}}, on_disk=second.snapshot, overwrite_drift=True)
+    assert third.exit_code == 0
+    assert fake.create_batches == creates_before
+    assert_no_duplicate_keys(saved)
+    (new_id,) = fake.policies
+    assert [n["name"] for n in fake.policies.values()] == ["No PII in prompts"]
+    keyed = [r for r in third.snapshot.policies if r.key == "no-pii"]
+    assert [r.id for r in keyed] == [new_id]
+    assert old_id not in {r.id for r in third.snapshot.policies}
+
+
+def test_a_recreate_that_was_saved_but_not_recorded_is_adopted_not_duplicated():
+    from racpolicy.client import ItemResult
+
+    fake = FakeTenant()
+    first, _ = run(fake, {"no-pii": {}})
+    (old_id,) = fake.policies
+    del fake.policies[old_id]
+
+    real_create = fake.create_policies
+
+    def saved_but_no_id(items):
+        # The server saves the policy, but the response carries no id to record.
+        return [ItemResult(r.index, None, True, None, None) for r in real_create(items)]
+
+    fake.create_policies = saved_but_no_id
+    second, _ = run(fake, {"no-pii": {}}, on_disk=first.snapshot, overwrite_drift=True)
+    assert second.exit_code == 1 and len(fake.policies) == 1
+
+    fake.create_policies = real_create
+    assert_adopted_after_a_lost_recreate(fake, second, old_id)
+
+
+def test_a_recreate_saved_before_an_error_with_failed_recovery_is_adopted_not_duplicated():
+    from racpolicy.errors import ApiError
+
+    fake = FakeTenant()
+    first, _ = run(fake, {"no-pii": {}})
+    (old_id,) = fake.policies
+    del fake.policies[old_id]
+
+    real_create = fake.create_policies
+    real_list = fake.list_policies
+
+    def saved_then_error(items):
+        real_create(items)
+        raise ApiError("create failed after saving")
+
+    def failing_recovery(*, names=None, sources=None):
+        if names:
+            raise ApiError("recovery listing failed")
+        return real_list(names=names, sources=sources)
+
+    fake.create_policies = saved_then_error
+    fake.list_policies = failing_recovery
+    second, _ = run(fake, {"no-pii": {}}, on_disk=first.snapshot, overwrite_drift=True)
+    assert second.exit_code == 1 and len(fake.policies) == 1
+    assert second.snapshot.managed()["no-pii"].id == old_id
+
+    fake.create_policies = real_create
+    fake.list_policies = real_list
+    assert_adopted_after_a_lost_recreate(fake, second, old_id)
 ```
 
 - [ ] **Step 3: Run them and confirm they fail**
@@ -6042,10 +6169,13 @@ def _recover_creates(
                 found[live.policy.name.casefold()].append(live)
     except ApiError:
         found.clear()
+    wanted = [item.want.name.casefold() for item in batch if item.want is not None]
     for item in batch:
         assert item.want is not None
-        matches = found.get(item.want.name.casefold(), [])
-        if len(matches) == 1 and matches[0].policy == item.want:
+        folded = item.want.name.casefold()
+        matches = found.get(folded, [])
+        # Two items sharing a name cannot be told apart, so neither is claimed.
+        if wanted.count(folded) == 1 and len(matches) == 1 and matches[0].policy == item.want:
             message = "created (recovered after an error)"
             _record_created(state, item, matches[0].id, outcomes, message)
         else:
