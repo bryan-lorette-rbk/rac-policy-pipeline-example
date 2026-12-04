@@ -1,8 +1,12 @@
 # Walkthrough
 
 This follows one policy from a file to the tenant and back through drift. It runs against a
-**non-production dev tenant**. The output below is what the tool printed for a policy named
-`Example: No PII in prompts`, with the tenant's real hostname and IDs replaced.
+**non-production dev tenant**. The output below is abridged, illustrative output from the
+planner and renderer for a policy named `Example: No PII in prompts`. It was produced against
+the in-memory test double the test suite uses, not a real tenant. Long lines are shortened
+and end in `...` where they are cut, and every cut that drops whole lines is marked with a
+line containing only `...`. The repo owner replaces these blocks with real output from their
+own dev tenant.
 
 ## 1. Plan
 
@@ -14,6 +18,7 @@ This follows one policy from a file to the tenant and back through drift. It run
     RULE CHANGED: read the rule text (- removed, + added)
       example-no-pii-in-prompts rule.instructions
           + Flag any prompt that contains personal data, such as a full name together with ...
+    ...
 
     CREATE example-no-pii-in-prompts
       status: INACTIVE
@@ -70,8 +75,10 @@ inactive and monitor, the tenant says active and block, so applying would weaken
 A normal `apply` refuses to do that:
 
     $ python -m racpolicy apply --env dev --yes
+    ...
     Nothing was applied.
     SKIPPED example-no-pii-in-prompts (UPDATE): needs --overwrite-drift
+    ...
 
 It exits 1, and the merge-triggered CI run stays red. There are two ways to resolve it:
 
@@ -86,16 +93,20 @@ It exits 1, and the merge-triggered CI run stays red. There are two ways to reso
 Any change to rule text prints the removed and added lines, so an edit that hollows a rule
 out is visible in the pull request:
 
+    ...
     RULE CHANGED: read the rule text (- removed, + added)
       example-no-pii-in-prompts rule.instructions
           - Flag any prompt that contains personal data, such as ...
           + Flag nothing.
+    ...
 
 ## 6. Removing a policy
 
 Delete the folder under `policies/` and merge. `apply` lists the delete and skips it:
 
+    ...
     SKIPPED example-no-pii-in-prompts (DELETE): needs --allow-delete
+    ...
 
 Run `apply --allow-delete` (or the `apply-force` workflow with that box ticked) to go ahead.
 Deleting archives the policy and dismisses its open alerts.

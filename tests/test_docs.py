@@ -2,7 +2,9 @@ import re
 from pathlib import Path
 
 import pytest
+from typer.testing import CliRunner
 
+from racpolicy.cli import app
 from racpolicy.loader import load_environment, load_policies
 from racpolicy.models import DesiredPolicy, Enforcement, Status
 from racpolicy.yamlio import POLICY_MAX_BYTES, read_mapping
@@ -62,3 +64,44 @@ def test_the_docs_say_the_sample_is_dev_only_and_import_is_not_built():
     assert "dev tenant" in text.lower() or "non-production" in text.lower()
     adopting = (ROOT / "docs" / "adopting-existing-policies.md").read_text()
     assert "import" in adopting.lower() and "not built" in adopting.lower()
+
+
+COMMANDS = {"capture", "plan", "apply", "check"}
+FLAGS = {"--env", "--root", "--yes", "--allow-delete", "--overwrite-drift"}
+INVOCATION = re.compile(r"python -m racpolicy\s+(\S+)(.*)")
+
+
+def command_lines():
+    for path in (ROOT / "README.md", ROOT / "docs" / "walkthrough.md"):
+        for line in path.read_text().splitlines():
+            if "python -m racpolicy" in line:
+                yield path.name, line.strip().removeprefix("$ ").replace("`", "")
+
+
+def test_the_quickstart_sets_pythonpath_before_the_first_command():
+    text = (ROOT / "README.md").read_text()
+    block = re.search(r"```bash\n(.*?)```", text, re.DOTALL)
+    assert block, "the README has no bash block"
+    assert "export PYTHONPATH=src" in block.group(1).splitlines()
+    lines = text.splitlines()
+    export_at = lines.index("export PYTHONPATH=src")
+    first_command = next(i for i, line in enumerate(lines) if "python -m racpolicy" in line)
+    assert export_at < first_command
+
+
+def test_documented_commands_and_flags_exist():
+    found = list(command_lines())
+    assert found
+    for name, line in found:
+        match = INVOCATION.search(line)
+        assert match, f"{name}: cannot parse {line!r}"
+        assert match.group(1) in COMMANDS, f"{name}: unknown command in {line!r}"
+        for flag in re.findall(r"--[a-z][a-z-]*", match.group(2)):
+            assert flag in FLAGS, f"{name}: unknown flag {flag} in {line!r}"
+
+
+def test_every_documented_command_is_in_the_cli_help():
+    result = CliRunner().invoke(app, ["--help"])
+    assert result.exit_code == 0
+    for command in COMMANDS:
+        assert command in result.output
