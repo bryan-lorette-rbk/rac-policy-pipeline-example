@@ -1,0 +1,5 @@
+# Which tenant to talk to, and which environment variables hold the credentials.
+# Never put a credential value in this file.
+tenant: example.my.rubrik.com
+client_id_env: RAC_DEV_CLIENT_ID
+client_secret_env: RAC_DEV_CLIENT_SECRET

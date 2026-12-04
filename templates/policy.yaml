@@ -1,0 +1,29 @@
+# Copy this folder to policies/<key>/policy.yaml. The folder name is the policy's key:
+# lowercase letters, digits, and hyphens. It never changes, even if you rename the policy.
+#
+# This starter is INACTIVE and MONITOR on purpose. Deploy it, look at the alerts it raises,
+# then change status and enforcement in a reviewed pull request.
+kind: custom
+name: "Replace with a short, unique policy name"
+description: "One sentence on what this policy is for."
+status: INACTIVE
+enforcement: MONITOR
+severity: HIGH
+# Where alerts are raised, and where BLOCK or ASK acts. Both are required.
+# Values: PROMPT, AGENT_RESPONSE, TOOL_CALL, TOOL_RESPONSE
+monitored_surfaces: [PROMPT, AGENT_RESPONSE]
+enforced_surfaces: [PROMPT, AGENT_RESPONSE]
+rule:
+  instructions: "Describe, in plain language, what should be flagged."
+# Omit scope to cover every agent and tool. Names must match a discovered agent or tool exactly
+# (case is ignored). A name that matches nothing, or two things, stops the run.
+# scope:
+#   agents:
+#     mode: ONLY            # or ALL_EXCEPT
+#     names: ["Finance Assistant"]
+#   tools:
+#     mode: ALL_EXCEPT
+#     names: ["web_search"]
+metadata:                   # stays in this repo; never sent to Rubrik
+  owner: your-team
+  tags: []

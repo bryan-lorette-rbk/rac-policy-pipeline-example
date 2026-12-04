@@ -1,0 +1,20 @@
+kind: custom
+name: "Example: No card numbers in responses"
+description: "Flags agent responses that contain a payment card number."
+status: INACTIVE
+enforcement: MONITOR
+severity: HIGH
+monitored_surfaces: [AGENT_RESPONSE]
+enforced_surfaces: [AGENT_RESPONSE]
+rule:
+  instructions: "Flag any response that contains a full payment card number."
+  safe: "The last four digits of a card."
+  violates: "A full 16 digit card number."
+# To cover one agent only, uncomment and use the exact name of a discovered agent:
+# scope:
+#   agents:
+#     mode: ONLY
+#     names: ["Finance Assistant"]
+metadata:
+  owner: example-team
+  tags: [example, pci]
