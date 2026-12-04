@@ -7666,12 +7666,14 @@ git commit -m "Add the GitHub Actions workflows, code owners, and security setup
 
 - [ ] **Step 1: Write the failing tests**
 
-```python file=tests/test_docs.py
+````python file=tests/test_docs.py
 import re
 from pathlib import Path
 
 import pytest
+from typer.testing import CliRunner
 
+from racpolicy.cli import app
 from racpolicy.loader import load_environment, load_policies
 from racpolicy.models import DesiredPolicy, Enforcement, Status
 from racpolicy.yamlio import POLICY_MAX_BYTES, read_mapping
@@ -7697,8 +7699,8 @@ def test_the_samples_load_and_are_all_inactive_and_monitor_only():
 
 
 def test_the_example_environment_holds_no_secret_values():
+    # No check on the hostname: the README tells operators to put their real tenant here.
     config = load_environment(ROOT, "dev")
-    assert config.tenant.endswith(".example.com") or "example" in config.tenant
     assert config.client_id_env.isupper() and config.client_secret_env.isupper()
 
 
@@ -7731,7 +7733,48 @@ def test_the_docs_say_the_sample_is_dev_only_and_import_is_not_built():
     assert "dev tenant" in text.lower() or "non-production" in text.lower()
     adopting = (ROOT / "docs" / "adopting-existing-policies.md").read_text()
     assert "import" in adopting.lower() and "not built" in adopting.lower()
-```
+
+
+COMMANDS = {"capture", "plan", "apply", "check"}
+FLAGS = {"--env", "--root", "--yes", "--allow-delete", "--overwrite-drift"}
+INVOCATION = re.compile(r"python -m racpolicy\s+(\S+)(.*)")
+
+
+def command_lines():
+    for path in (ROOT / "README.md", ROOT / "docs" / "walkthrough.md"):
+        for line in path.read_text().splitlines():
+            if "python -m racpolicy" in line:
+                yield path.name, line.strip().removeprefix("$ ").replace("`", "")
+
+
+def test_the_quickstart_sets_pythonpath_before_the_first_command():
+    text = (ROOT / "README.md").read_text()
+    block = re.search(r"```bash\n(.*?)```", text, re.DOTALL)
+    assert block, "the README has no bash block"
+    assert "export PYTHONPATH=src" in block.group(1).splitlines()
+    lines = text.splitlines()
+    export_at = lines.index("export PYTHONPATH=src")
+    first_command = next(i for i, line in enumerate(lines) if "python -m racpolicy" in line)
+    assert export_at < first_command
+
+
+def test_documented_commands_and_flags_exist():
+    found = list(command_lines())
+    assert found
+    for name, line in found:
+        match = INVOCATION.search(line)
+        assert match, f"{name}: cannot parse {line!r}"
+        assert match.group(1) in COMMANDS, f"{name}: unknown command in {line!r}"
+        for flag in re.findall(r"--[a-z][a-z-]*", match.group(2)):
+            assert flag in FLAGS, f"{name}: unknown flag {flag} in {line!r}"
+
+
+def test_every_documented_command_is_in_the_cli_help():
+    result = CliRunner().invoke(app, ["--help"])
+    assert result.exit_code == 0
+    for command in COMMANDS:
+        assert command in result.output
+````
 
 - [ ] **Step 2: Run them and confirm they fail**
 
@@ -7868,9 +7911,13 @@ You need Python 3.11 or later, a dev tenant with Agent Cloud, and a service acco
 ```bash
 uv venv --python 3.12 .venv && source .venv/bin/activate
 uv pip install --require-hashes -r requirements-dev.lock
+export PYTHONPATH=src
 export RAC_DEV_CLIENT_ID='client|...'
 export RAC_DEV_CLIENT_SECRET='...'
 ```
+
+The lock files install the dependencies but not the project itself, so run the commands
+below from the repo root with `PYTHONPATH=src` set, which is also what the workflows do.
 
 1. Put your tenant hostname in `environments/dev.yaml`.
 2. Record what is already there: `python -m racpolicy capture --env dev`.
@@ -7936,8 +7983,12 @@ python -m racpolicy apply --env dev --yes --overwrite-drift
 # Walkthrough
 
 This follows one policy from a file to the tenant and back through drift. It runs against a
-**non-production dev tenant**. The output below is what the tool printed for a policy named
-`Example: No PII in prompts`, with the tenant's real hostname and IDs replaced.
+**non-production dev tenant**. The output below is abridged, illustrative output from the
+planner and renderer for a policy named `Example: No PII in prompts`. It was produced against
+the in-memory test double the test suite uses, not a real tenant. Long lines are shortened
+and end in `...` where they are cut, and every cut that drops whole lines is marked with a
+line containing only `...`. The repo owner replaces these blocks with real output from their
+own dev tenant.
 
 ## 1. Plan
 
@@ -7949,6 +8000,7 @@ This follows one policy from a file to the tenant and back through drift. It run
     RULE CHANGED: read the rule text (- removed, + added)
       example-no-pii-in-prompts rule.instructions
           + Flag any prompt that contains personal data, such as a full name together with ...
+    ...
 
     CREATE example-no-pii-in-prompts
       status: INACTIVE
@@ -8005,8 +8057,10 @@ inactive and monitor, the tenant says active and block, so applying would weaken
 A normal `apply` refuses to do that:
 
     $ python -m racpolicy apply --env dev --yes
+    ...
     Nothing was applied.
     SKIPPED example-no-pii-in-prompts (UPDATE): needs --overwrite-drift
+    ...
 
 It exits 1, and the merge-triggered CI run stays red. There are two ways to resolve it:
 
@@ -8021,16 +8075,20 @@ It exits 1, and the merge-triggered CI run stays red. There are two ways to reso
 Any change to rule text prints the removed and added lines, so an edit that hollows a rule
 out is visible in the pull request:
 
+    ...
     RULE CHANGED: read the rule text (- removed, + added)
       example-no-pii-in-prompts rule.instructions
           - Flag any prompt that contains personal data, such as ...
           + Flag nothing.
+    ...
 
 ## 6. Removing a policy
 
 Delete the folder under `policies/` and merge. `apply` lists the delete and skips it:
 
+    ...
     SKIPPED example-no-pii-in-prompts (DELETE): needs --allow-delete
+    ...
 
 Run `apply --allow-delete` (or the `apply-force` workflow with that box ticked) to go ahead.
 Deleting archives the policy and dismisses its open alerts.
