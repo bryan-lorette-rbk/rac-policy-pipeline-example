@@ -7078,7 +7078,7 @@ The credential variable names are fixed by `environments/dev.yaml` (`RAC_DEV_CLI
 
 - [ ] **Step 1: Write the failing workflow tests**
 
-```python file=tests/test_workflows.py
+`````python file=tests/test_workflows.py
 """Executable form of the spec's workflow rules (section 12). If a workflow edit breaks
 one of these, the change weakens the pipeline's security and should be a deliberate act."""
 
@@ -7249,6 +7249,40 @@ def test_the_exit_code_of_apply_is_what_makes_the_job_red():
             assert order.index("apply") < len(order) - 1
 
 
+def test_the_snapshot_commit_stages_only_state_and_never_everything():
+    for name in ("apply.yml", "apply-force.yml"):
+        for _, job in jobs(ROOT / ".github/workflows" / name):
+            commit = [s for s in job["steps"] if "git push" in s.get("run", "")]
+            script = commit[0]["run"]
+            lines = [line.strip() for line in script.splitlines()]
+            adds = [line for line in lines if line.startswith("git add")]
+            assert adds == ["git add state/"], f"{name}: {adds}"
+            for banned in ("commit -a", "commit --all", "add --all", "add -A", "add ."):
+                assert banned not in script, f"{name}: {banned}"
+            assert not re.search(r"git commit.* (-a|--all)\b", script), f"{name}: commit -a"
+            assert "git stage" not in script and "git -C" not in script, name
+
+
+def test_apply_push_trigger_has_only_a_branch_filter():
+    assert set(workflow("apply.yml")["triggers"]["push"]) == {"branches"}
+
+
+def test_plan_skips_pull_requests_from_forks():
+    job = workflow("plan.yml")["jobs"]["plan"]
+    assert job["if"] == "github.event.pull_request.head.repo.full_name == github.repository"
+
+
+def test_plan_summary_indents_the_plan_instead_of_fencing_it():
+    script = next(s["run"] for s in steps(ROOT / ".github/workflows/plan.yml")
+                  if "GITHUB_STEP_SUMMARY" in s.get("run", ""))
+    assert r"s/\r/\\r/g" in script and "s/^/    /" in script
+    block = script[script.index("{"):script.index("GITHUB_STEP_SUMMARY")]
+    writers = [line.strip() for line in block.splitlines() if "plan.txt" in line]
+    assert len(writers) == 1 and writers[0].startswith("sed -e "), writers
+    fences = [line for line in script.splitlines() if re.search(r"`{3,}", line)]
+    assert not fences, f"plan text can close a fence: {fences}"
+
+
 def test_codeowners_covers_the_security_relevant_paths():
     owners = (ROOT / ".github" / "CODEOWNERS").read_text()
     for path in ("/policies/", "/state/", "/environments/", "/src/", "/.github/"):
@@ -7258,7 +7292,7 @@ def test_codeowners_covers_the_security_relevant_paths():
 def test_dependabot_covers_actions_and_pip():
     data = yaml.safe_load((ROOT / ".github" / "dependabot.yml").read_text())
     assert {u["package-ecosystem"] for u in data["updates"]} == {"github-actions", "pip"}
-```
+`````
 
 - [ ] **Step 2: Run them and confirm they fail**
 
@@ -7267,7 +7301,7 @@ Expected: FAIL. The first test fails because `.github/workflows` has no files ye
 
 - [ ] **Step 3: Write the read-only workflows**
 
-```yaml file=.github/workflows/plan.yml
+`````yaml file=.github/workflows/plan.yml
 name: plan
 
 # Read-only. Runs the plan on pull requests so reviewers see what a merge would do.
@@ -7302,11 +7336,10 @@ jobs:
           python -m racpolicy plan --env dev | tee plan.txt
           {
             echo '### Policy plan'
-            echo '```'
-            cat plan.txt
-            echo '```'
+            echo ''
+            sed -e 's/\r/\\r/g' -e 's/^/    /' plan.txt
           } >> "$GITHUB_STEP_SUMMARY"
-```
+`````
 
 ```yaml file=.github/workflows/check.yml
 name: check
@@ -7521,15 +7554,34 @@ Create three environments in the repository settings.
 
 | Environment | Used by | Secrets | Deployment branches | Reviewers |
 |---|---|---|---|---|
-| `dev-read` | `plan.yml`, `check.yml` | `RAC_DEV_CLIENT_ID`, `RAC_DEV_CLIENT_SECRET` for a **read-only** service account | any | none |
+| `dev-read` | `plan.yml`, `check.yml` | `RAC_DEV_CLIENT_ID`, `RAC_DEV_CLIENT_SECRET` for a **read-only** service account | any (main only if the account can write; see below) | none |
 | `dev-apply` | `apply.yml` | the same two names, for the **write** service account | `main` only | none |
 | `dev-force` | `apply-force.yml` | the same two names, for the write service account | `main` only | at least one required reviewer |
 
 Why: a pull request can edit a workflow or `src/`, and `plan.yml` runs that edited code
-with `dev-read`'s secrets. The read-only account limits what it can reach. The write
-secrets are only released to runs of `main`, so a branch with an edited workflow cannot
-read them. If the tenant cannot issue a read-only service account (`docs/api-findings.md`
-item 9), do not run `plan.yml` on pull requests: change its trigger to `workflow_dispatch`.
+with `dev-read`'s secrets. The write secrets are only released to runs of `main`, so a
+branch with an edited workflow cannot read them.
+
+Store `RAC_DEV_CLIENT_ID`, `RAC_DEV_CLIENT_SECRET` and any App key only as environment
+secrets, never as repository or organisation secrets; repository and organisation secrets
+are readable from any branch and bypass the environment rules.
+
+If the tenant can issue a read-only service account (`docs/api-findings.md` item 9), put
+it in `dev-read`. Even then, assume that any contributor who can push a branch or open a
+same-repo pull request can read every policy in the tenant, because their edited code
+runs with `dev-read`'s secrets. Treat the plan summary as untrusted for any pull request
+that changes `src/` or `.github/`.
+
+If the tenant cannot issue a read-only service account, `dev-read` must not hold a
+credential that can write while it allows any branch. The control is restricting
+`dev-read`'s deployment branches to `main`; changing `plan.yml`'s trigger alone protects
+nothing, because a branch can put a `pull_request` trigger back. So restrict the
+deployment branches to `main`, and also change `plan.yml`'s trigger to
+`workflow_dispatch` so the plan does not run on pull requests at all (this requires
+updating `test_triggers_are_exactly_the_documented_ones` in `tests/test_workflows.py`),
+and accept that `check.yml` then also runs only from
+`main`. Otherwise anyone who can push a branch could run either workflow from that branch
+with edited code and obtain a credential that can write.
 
 Use separate service accounts for dev and prod, and give each only the permissions
 listed in `docs/permissions.md`.
@@ -7538,10 +7590,38 @@ listed in `docs/permissions.md`.
 
 - Require a pull request before merging.
 - Require approval from a code owner, and from someone other than the last person to push.
-- Do not allow administrators to bypass, except for the account that pushes the snapshot.
-- Allow the snapshot bot (`racpolicy-bot`) to push. `apply.yml` and `apply-force.yml` commit
-  `state/` straight to `main`. If your organisation does not allow a bypass for one bot,
-  point those workflows at a `state` branch instead and say so in `docs/api-findings.md`.
+- Do not allow administrators to bypass.
+
+`apply.yml` and `apply-force.yml` commit `state/` straight to `main`. The push is
+authenticated by the workflow's `GITHUB_TOKEN`, which GitHub shows as
+`github-actions[bot]`. `racpolicy-bot` is only the commit author name the workflow sets;
+it is not an account and cannot be added to a bypass list.
+
+Do not put the workflow's `GITHUB_TOKEN` (`github-actions[bot]`) on `main`'s bypass list:
+any workflow on any branch can ask for a write token, so that would let anyone who can
+push a branch write to `main` without review.
+
+Instead, push the snapshot with a GitHub App token whose App is on `main`'s bypass list.
+This has not been verified against GitHub's current documentation, so check it and record
+the result in `docs/api-findings.md`. The conditions:
+
+- Store the App's private key only as a secret of the `dev-apply` and `dev-force`
+  environments, which allow `main` only, and never as a repository or organisation
+  secret; otherwise any branch could read it and push to `main`.
+- Install the App only on this repository, with repository contents write and no other
+  permission.
+- Keep `[skip ci]` in the snapshot commit message, because pushes made with an App token
+  can trigger workflows.
+
+This needs code changes, not only settings: an App-token step pinned to a full commit SHA
+in both apply workflows, the checkout and push steps changed to use that token instead of
+`GITHUB_TOKEN`, and `tests/test_workflows.py` updated to match (its checkout and
+commit-step tests). Until that is done, the apply workflows' push to a protected `main` is
+rejected and the job goes red; the snapshot recovers on the next successful run.
+
+Do not keep the snapshot on a branch that anyone who can push branches can write to. The
+snapshot decides which tenant policy each file manages and what counts as drift, so
+rewriting it can make apply overwrite a policy without `--overwrite-drift`.
 
 ## Code owners
 
