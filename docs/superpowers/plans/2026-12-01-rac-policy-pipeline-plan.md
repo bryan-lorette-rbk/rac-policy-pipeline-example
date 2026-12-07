@@ -1790,6 +1790,50 @@ def test_a_deeply_nested_graphql_reply_is_an_api_error():
 def test_a_deeply_nested_token_reply_is_an_api_error():
     with pytest.raises(ApiError):
         make(TokenServer(httpx.Response(200, content=DEEP))).execute("query { a }")
+
+
+# M2: server fields that drive identity or recorded state are validated, not coerced.
+@pytest.mark.parametrize("flag", ["false", "true", "yes", 1, 0, None, "", []], ids=repr)
+def test_a_non_boolean_is_successful_is_an_api_error(flag):
+    bad = {**result(0), "isSuccessful": flag}
+    server = Server(mutation_reply("createAgentCloudPolicies", [bad]))
+    with pytest.raises(ApiError, match="unexpected response shape for createAgentCloudPolicies"):
+        make(server).create_policies([{"name": "x"}])
+
+
+def test_a_missing_is_successful_is_an_api_error():
+    bad = {k: v for k, v in result(0).items() if k != "isSuccessful"}
+    server = Server(mutation_reply("deleteAgentCloudPolicies", [bad]))
+    with pytest.raises(ApiError, match="unexpected response shape"):
+        make(server).delete_policies(["p"])
+
+
+@pytest.mark.parametrize(
+    "token",
+    ["   ", "\t", "abc\ndef", "abc\r\n::add-mask::x", "abc def", "abc\x00", "abc\x7f", "a b"],
+    ids=repr,
+)
+def test_an_access_token_with_whitespace_or_control_characters_is_rejected(token, capsys):
+    with pytest.raises(ApiError, match="no access_token") as error:
+        make(TokenServer(token)).execute("query { a }")
+    out = capsys.readouterr()
+    assert "::add-mask::" not in out.out + out.err
+    assert token not in str(error.value)
+
+
+@pytest.mark.parametrize("bad_id", [None, 5, ""], ids=repr)
+def test_list_policies_rejects_a_bad_id_instead_of_keying_it(bad_id):
+    # Two policies with a null id must not collapse into one before validation.
+    server = Server(page([{"id": bad_id}, {"id": bad_id}]))
+    with pytest.raises(ApiError, match="unexpected response shape for agentCloudPolicies"):
+        make(server).list_policies()
+
+
+@pytest.mark.parametrize("bad_id", [None, 5, ""], ids=repr)
+def test_a_lookup_rejects_a_bad_id(bad_id):
+    server = Server(lookup_page("agentCloudAgents", [{"id": bad_id}]))
+    with pytest.raises(ApiError, match="unexpected response shape for agentCloudAgents"):
+        make(server).find_agents_by_name(["a"])
 ```
 
 - [ ] **Step 2: Run them and confirm they fail**
@@ -1802,6 +1846,7 @@ Expected: FAIL with `ModuleNotFoundError: No module named 'racpolicy.client'`
 ```python file=src/racpolicy/client.py
 """GraphQL transport and the API operations. The only module that knows GraphQL."""
 
+import re
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -1815,6 +1860,7 @@ PAGE_SIZE = 100
 MAX_PAGES = 1000
 MAX_BATCH = 100
 LOOKUP_CHUNK = 50
+_TOKEN = re.compile(r"[\x21-\x7e]+")  # visible ASCII only: no whitespace or control characters
 
 _POLICY_FIELDS = """
   id name description status enforcementType severity source
@@ -1890,6 +1936,21 @@ def _error_text(error: Any) -> str:
     return "<non-text error>"
 
 
+def _node_id(node: Any) -> str:
+    """The id a node is keyed by. A null or non-string id raises instead of becoming 'None'."""
+    value = node["id"]
+    if not isinstance(value, str) or not value.strip():
+        raise TypeError("id")
+    return value
+
+
+def _success(value: Any) -> bool:
+    """isSuccessful must be a JSON boolean. The string "false" is not a success."""
+    if not isinstance(value, bool):
+        raise TypeError("isSuccessful")
+    return value
+
+
 def _chunks(values: Sequence[Any], size: int) -> Iterator[Sequence[Any]]:
     for start in range(0, len(values), size):
         yield values[start : start + size]
@@ -1956,7 +2017,9 @@ class GraphClient:
             token = response.json()["access_token"]
         except (ValueError, RecursionError, KeyError, TypeError):
             raise _fail("token response had no access_token") from None
-        if not isinstance(token, str) or not token:
+        if not isinstance(token, str) or not _TOKEN.fullmatch(token):
+            # Whitespace or a control character would break the bearer header and, through
+            # ::add-mask::, could inject a second workflow command.
             raise _fail("token response had no access_token")
         announce_token(token)
         self._token = token
@@ -2013,7 +2076,7 @@ class GraphClient:
         for chunk in _chunks(sorted(set(values)), LOOKUP_CHUNK):
             for node in self._paged(query, field, {"filter": {key: list(chunk)}}):
                 try:
-                    found[str(node["id"])] = node
+                    found[_node_id(node)] = node
                 except (KeyError, TypeError):
                     raise _fail(f"unexpected response shape for {field}") from None
         return list(found.values())
@@ -2029,7 +2092,7 @@ class GraphClient:
             filter_ = {**base, **({"names": list(group)} if group else {})}
             nodes = self._paged(LIST_POLICIES, "agentCloudPolicies", {"filter": filter_ or None})
             try:
-                found.update({str(node["id"]): node for node in nodes})
+                found.update({_node_id(node): node for node in nodes})
             except (KeyError, TypeError):
                 raise _fail("unexpected response shape for agentCloudPolicies") from None
         return list(found.values())
@@ -2064,7 +2127,7 @@ class GraphClient:
                 ItemResult(
                     index=int(item["index"]),
                     policy_id=item.get("policyId"),
-                    ok=bool(item["isSuccessful"]),
+                    ok=_success(item["isSuccessful"]),
                     error_type=item.get("errorType"),
                     error_message=item.get("errorMessage"),
                 )
@@ -2399,6 +2462,38 @@ def test_an_error_for_a_bad_scope_mode_does_not_echo_the_server_value(secret):
     with pytest.raises(ApiError) as error:
         canon_from_api(node)
     _assert_clean(error, "scope.agents.mode")
+
+
+# M2: identity fields from the server are validated, never coerced.
+@pytest.mark.parametrize("bad", [None, 123, "", "   ", ["x"]], ids=repr)
+def test_a_policy_id_that_is_not_a_non_empty_string_is_an_api_error(bad):
+    with pytest.raises(ApiError, match="invalid fields: id") as error:
+        live_from_api(api_node(id=bad))
+    assert "None" not in str(error.value) and "123" not in str(error.value)
+
+
+def test_a_missing_policy_id_is_an_api_error():
+    node = {k: v for k, v in api_node().items() if k != "id"}
+    with pytest.raises(ApiError, match="missing key 'id'"):
+        live_from_api(node)
+
+
+@pytest.mark.parametrize(
+    "ids",
+    ["abc", {"a": 1}, 7, [AGENT, 5], [AGENT, None]],
+    ids=["string", "dict", "int", "int-member", "null-member"],
+)
+def test_scope_ids_must_be_a_list_of_strings(ids):
+    node = api_node(scope={"agents": {"mode": "ONLY", "ids": ids}, "tools": None})
+    with pytest.raises(ApiError, match="invalid fields: scope.agents.ids"):
+        canon_from_api(node)
+
+
+def test_a_bad_scope_ids_error_does_not_echo_the_server_value(secret):
+    node = api_node(scope={"agents": None, "tools": {"mode": "ONLY", "ids": secret}})
+    with pytest.raises(ApiError) as error:
+        canon_from_api(node)
+    _assert_clean(error, "scope.tools.ids")
 ```
 
 - [ ] **Step 3: Run them and confirm they fail**
@@ -2528,11 +2623,22 @@ def _locations(error: ValidationError, prefix: str = "") -> list[str]:
     return [prefix + ".".join(str(part) for part in e["loc"]) for e in error.errors()]
 
 
+def _is_id(value: Any) -> bool:
+    """An identifier from the server: a non-empty string. Never coerced with str()."""
+    return isinstance(value, str) and bool(value.strip())
+
+
 def _target_from_api(raw: dict[str, Any] | None, name: str) -> CanonTarget | None:
     if not raw:
         return None
+    ids = raw.get("ids")
+    if ids is None:
+        ids = []
+    if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
+        # A string would otherwise be split into characters.
+        raise _Fields([f"scope.{name}.ids"])
     try:
-        return CanonTarget(mode=raw["mode"], ids=tuple(str(i) for i in raw.get("ids") or ()))
+        return CanonTarget(mode=raw["mode"], ids=tuple(ids))
     except ValidationError as error:
         raise _Fields(_locations(error, f"scope.{name}.")) from None
 
@@ -2604,8 +2710,11 @@ def live_from_api(node: dict[str, Any]) -> LivePolicy:
             source = Source(node["source"])
         except ValueError:
             raise _Fields(["source"]) from None
+        raw_id = node["id"]
+        if not _is_id(raw_id):
+            raise _Fields(["id"])
         return LivePolicy(
-            id=str(node["id"]),
+            id=raw_id,
             source=source,
             is_added_to_account=bool(node.get("isAddedToAccount", True)),
             policy=policy,
@@ -4064,20 +4173,22 @@ def test_turning_a_policy_on_is_an_escalation():
     assert kinds(make(status="INACTIVE"), make(status="ACTIVE")) == ["ESCALATION"]
 
 
-@pytest.mark.parametrize(
-    ("before", "after", "expected"),
-    [
-        ("BLOCK", "MONITOR", "WEAKENING"),
-        ("BLOCK", "ASK_FALLBACK_TO_BLOCK", "WEAKENING"),
-        ("ASK_FALLBACK_TO_BLOCK", "ASK_FALLBACK_TO_MONITOR", "WEAKENING"),
-        ("ASK_FALLBACK_TO_MONITOR", "MONITOR", "WEAKENING"),
-        ("MONITOR", "BLOCK", "ESCALATION"),
-        ("MONITOR", "ASK_FALLBACK_TO_MONITOR", "ESCALATION"),
-        ("ASK_FALLBACK_TO_MONITOR", "ASK_FALLBACK_TO_BLOCK", "ESCALATION"),
-    ],
-)
-def test_enforcement_moves_follow_the_rank(before, after, expected):
-    assert kinds(make(enforcement=before), make(enforcement=after)) == [expected]
+ORDER = ["MONITOR", "ASK_FALLBACK_TO_MONITOR", "ASK_FALLBACK_TO_BLOCK", "BLOCK"]
+PAIRS = [(b, a) for b in ORDER for a in ORDER if b != a]
+
+
+def test_all_twelve_ordered_enforcement_pairs_are_covered():
+    assert len(PAIRS) == 12
+
+
+@pytest.mark.parametrize(("before", "after"), PAIRS, ids=lambda v: v)
+def test_enforcement_moves_follow_the_rank(before, after):
+    lowered = ORDER.index(after) < ORDER.index(before)
+    expected = FlagKind.WEAKENING if lowered else FlagKind.ESCALATION
+    flags = flags_for_change(make(enforcement=before), make(enforcement=after))
+    assert [(f.kind, f.field) for f in flags] == [(expected, "enforcement")]
+    word = "lowered" if expected is FlagKind.WEAKENING else "raised"
+    assert flags[0].detail == f"enforcement {word}: {before} -> {after}"
 
 
 def test_removing_a_surface_is_a_weakening_and_adding_one_is_not():
@@ -4139,20 +4250,65 @@ def test_agents_and_tools_are_classified_independently():
         tools=CanonTarget(mode=ScopeMode.ONLY, ids=()),
     )
     flags = flags_for_change(make(scope=before), make(scope=after))
-    by_field = {(f.field, f.kind.value) for f in flags}
-    assert ("scope.agents", "ESCALATION") in by_field
-    assert any(f.field == "scope.tools" for f in flags)
+    assert [(f.field, f.kind) for f in flags] == [
+        ("scope.tools", FlagKind.WEAKENING),
+        ("scope.agents", FlagKind.ESCALATION),
+    ]
+
+
+def tools(mode, *ids):
+    return CanonScope(tools=CanonTarget(mode=mode, ids=ids))
 
 
 @pytest.mark.parametrize(
-    "field",
-    ["instructions", "definitions", "safe", "violates"],
+    ("before", "after", "expected"),
+    [
+        (tools(ScopeMode.ONLY, "t1"), tools(ScopeMode.ONLY), [FlagKind.WEAKENING]),
+        (tools(ScopeMode.ONLY, "t1", "t2"), tools(ScopeMode.ONLY, "t1"), [FlagKind.WEAKENING]),
+        (tools(ScopeMode.ONLY, "t1"), tools(ScopeMode.ONLY, "t1", "t2"), [FlagKind.ESCALATION]),
+        (tools(ScopeMode.ALL_EXCEPT, "t1"), tools(ScopeMode.ALL_EXCEPT, "t1", "t2"),
+         [FlagKind.WEAKENING]),
+        (tools(ScopeMode.ALL_EXCEPT, "t1", "t2"), tools(ScopeMode.ALL_EXCEPT, "t1"),
+         [FlagKind.ESCALATION]),
+        (CanonScope(), tools(ScopeMode.ONLY, "t1"), [FlagKind.WEAKENING]),
+        (tools(ScopeMode.ONLY, "t1"), CanonScope(), [FlagKind.ESCALATION]),
+        (tools(ScopeMode.ONLY, "t1"), tools(ScopeMode.ALL_EXCEPT, "t1"),
+         [FlagKind.WEAKENING, FlagKind.ESCALATION]),
+    ],
 )
-def test_every_rule_text_field_triggers_rule_changed(field):
-    before = make()
-    rule = {"instructions": "Flag prompts that contain personal data.", field: "changed"}
-    after = make(rule=rule) if field != "instructions" else make(rule={"instructions": "other"})
-    assert FlagKind.RULE_CHANGED.value in kinds(before, after)
+def test_tool_scope_changes_carry_the_exact_field_and_kind(before, after, expected):
+    flags = flags_for_change(make(scope=before), make(scope=after))
+    assert [(f.field, f.kind) for f in flags] == [("scope.tools", k) for k in expected]
+
+
+def test_an_only_list_emptied_to_nothing_is_a_weakening_of_that_dimension():
+    before, after = only(A1), CanonScope(agents=CanonTarget(mode=ScopeMode.ONLY, ids=()))
+    flags = flags_for_change(make(scope=before), make(scope=after))
+    assert [(f.field, f.kind) for f in flags] == [("scope.agents", FlagKind.WEAKENING)]
+
+
+@pytest.mark.parametrize("field", ["monitored_surfaces", "enforced_surfaces"])
+def test_a_surface_swap_is_a_weakening_of_that_field_only(field):
+    flags = flags_for_change(make(**{field: ["PROMPT"]}), make(**{field: ["TOOL_CALL"]}))
+    assert [(f.field, f.kind) for f in flags] == [(field, FlagKind.WEAKENING)]
+    assert flags[0].detail == "surface removed: PROMPT"
+
+
+def test_a_category_swap_is_a_weakening_naming_the_removed_category():
+    flags = flags_for_change(make(categories=["pci"]), make(categories=["phi"]))
+    assert [(f.field, f.kind) for f in flags] == [("categories", FlagKind.WEAKENING)]
+    assert flags[0].detail == "category removed: pci"
+
+
+@pytest.mark.parametrize("field", ["instructions", "definitions", "safe", "violates"])
+def test_every_rule_text_field_triggers_rule_changed_on_that_field(field):
+    base = "Flag prompts that contain personal data."
+    before = make(rule={"instructions": base})
+    after = make(rule={"instructions": "other"} if field == "instructions" else
+                 {"instructions": base, field: "changed"})
+    flags = flags_for_change(before, after)
+    assert [(f.field, f.kind) for f in flags] == [(f"rule.{field}", FlagKind.RULE_CHANGED)]
+    assert flags[0].after == ("other" if field == "instructions" else "changed")
 
 
 def test_rule_changed_shows_the_full_before_and_after():
@@ -4184,29 +4340,37 @@ def test_flags_are_sorted_weakenings_first():
     assert order[0] == "WEAKENING" and order[-1] == "ESCALATION"
 
 
-def test_a_new_blocking_active_policy_is_an_escalation_and_shows_its_rule():
-    flags = flags_for_create(make(status="ACTIVE", enforcement="BLOCK"))
-    assert [f.kind.value for f in flags] == ["RULE_CHANGED", "ESCALATION"]
+CREATE_CASES = [
+    (status, enforcement, status == "ACTIVE" and enforcement != "MONITOR")
+    for status in ("ACTIVE", "INACTIVE")
+    for enforcement in ORDER
+]
 
 
-def test_a_new_inactive_monitor_policy_still_shows_its_rule_but_no_escalation():
+@pytest.mark.parametrize(("status", "enforcement", "escalates"), CREATE_CASES)
+def test_creating_a_policy_escalates_only_when_active_and_interrupting(
+    status, enforcement, escalates
+):
+    flags = flags_for_create(make(status=status, enforcement=enforcement))
+    expected = [(FlagKind.RULE_CHANGED, "rule.instructions")]
+    if escalates:
+        expected.append((FlagKind.ESCALATION, "enforcement"))
+    assert [(f.kind, f.field) for f in flags] == expected
+    if escalates:
+        assert flags[-1].detail == f"created ACTIVE with {enforcement}"
+
+
+def test_a_new_policy_shows_its_full_rule_as_added_text():
     flags = flags_for_create(make())
-    assert [f.kind.value for f in flags] == ["RULE_CHANGED"]
+    assert flags[0].before == ""
+    assert flags[0].after == "Flag prompts that contain personal data."
     assert "Flag prompts that contain personal data." in flags[0].detail
-
-
-def test_active_monitor_creation_is_not_an_escalation():
-    assert FlagKind.ESCALATION.value not in {
-        f.kind.value for f in flags_for_create(make(status="ACTIVE", enforcement="MONITOR"))
-    }
 
 
 def test_a_delete_is_a_weakening_that_explains_what_happens():
     flag = delete_flag()
     assert flag.kind is FlagKind.WEAKENING and flag.field == "delete"
     assert "archive" in flag.detail and "no restore" in flag.detail
-
-
 
 
 def test_rule_flags_carry_before_and_after_as_separate_texts():
@@ -4383,6 +4547,22 @@ def flags_for_create(policy: CanonPolicy) -> list[Flag]:
     if policy.status is Status.ACTIVE and policy.enforcement is not Enforcement.MONITOR:
         detail = f"created ACTIVE with {policy.enforcement.value}"
         flags.append(Flag(FlagKind.ESCALATION, "enforcement", detail))
+    return _sorted(flags)
+
+
+def flags_for_recreate(baseline: CanonPolicy, policy: CanonPolicy) -> list[Flag]:
+    """A recreate has no live policy, so the baseline is compared to the file.
+
+    The tenant has nothing right now, so the create-time ESCALATION for a new ACTIVE
+    blocking or asking policy is kept too, unless the comparison already flags that field.
+    """
+    flags = flags_for_change(baseline, policy)
+    seen = {(f.kind, f.field) for f in flags}
+    flags += [
+        f
+        for f in flags_for_create(policy)
+        if f.kind is FlagKind.ESCALATION and (f.kind, f.field) not in seen
+    ]
     return _sorted(flags)
 
 
@@ -4714,6 +4894,135 @@ def test_a_vanished_policy_never_adopts_a_same_named_built_in():
     built_in = live(id=ID2, source="BUILT_IN", naturalLanguageRule=None)
     item = only_item(build_plan({"no-pii": want()}, [built_in], snap(managed())))
     assert item.action is Action.RECREATE and item.needs_overwrite
+
+
+# I1: a recreate compares the baseline to the file (spec section 9), and keeps the
+# create-time ESCALATION because the tenant currently has nothing.
+STRONG = {"status": "ACTIVE", "enforcementType": "BLOCK", "severity": "CRITICAL"}
+
+
+def _recreate(file_policy, **baseline):
+    plan = build_plan({"no-pii": file_policy}, [], snap(managed(**baseline)))
+    item = only_item(plan)
+    assert item.action is Action.RECREATE and item.needs_overwrite
+    assert plan.has_changes()
+    return item
+
+
+def test_a_recreate_that_weakens_the_baseline_carries_weakening_flags():
+    item = _recreate(want(status="INACTIVE", enforcement="MONITOR", severity="LOW"), **STRONG)
+    pairs = [(f.kind, f.field) for f in item.flags]
+    assert pairs == [
+        (FlagKind.WEAKENING, "enforcement"),
+        (FlagKind.WEAKENING, "severity"),
+        (FlagKind.WEAKENING, "status"),
+    ]
+
+
+def test_a_recreate_with_an_edited_rule_shows_the_baseline_text_as_before():
+    item = _recreate(want(rule={"instructions": "Flag nothing."}))
+    rule = [f for f in item.flags if f.kind is FlagKind.RULE_CHANGED]
+    assert [f.field for f in rule] == ["rule.instructions"]
+    assert rule[0].before == "Flag prompts that contain personal data."
+    assert rule[0].after == "Flag nothing."
+
+
+def test_a_recreate_with_an_unchanged_inactive_policy_carries_no_flags():
+    assert _recreate(want()).flags == ()
+
+
+@pytest.mark.parametrize(
+    "enforcement", ["BLOCK", "ASK_FALLBACK_TO_BLOCK", "ASK_FALLBACK_TO_MONITOR"]
+)
+def test_recreating_an_unchanged_active_interrupting_policy_is_an_escalation(enforcement):
+    item = _recreate(
+        want(status="ACTIVE", enforcement=enforcement), status="ACTIVE", enforcementType=enforcement
+    )
+    assert [(f.kind, f.field) for f in item.flags] == [(FlagKind.ESCALATION, "enforcement")]
+
+
+def test_recreating_an_active_monitor_policy_is_not_an_escalation():
+    item = _recreate(want(status="ACTIVE"), status="ACTIVE")
+    assert item.flags == ()
+
+
+def test_a_recreate_that_raises_enforcement_carries_one_enforcement_escalation():
+    item = _recreate(want(status="ACTIVE", enforcement="BLOCK"), status="ACTIVE")
+    pairs = [(f.kind, f.field) for f in item.flags]
+    assert pairs == [(FlagKind.ESCALATION, "enforcement")]
+    assert "raised" in item.flags[0].detail
+
+
+def test_a_recreate_that_turns_a_blocking_policy_on_flags_status_and_enforcement():
+    item = _recreate(
+        want(status="ACTIVE", enforcement="BLOCK"), status="INACTIVE", enforcementType="BLOCK"
+    )
+    pairs = [(f.kind, f.field) for f in item.flags]
+    assert pairs == [(FlagKind.ESCALATION, "enforcement"), (FlagKind.ESCALATION, "status")]
+
+
+# M3: a folder renamed in the repo and a display name renamed in the tenant.
+def test_a_rename_on_both_sides_is_a_rekey_and_a_drifted_update_not_create_and_delete():
+    renamed_in_tenant = live(name="Renamed in the UI")
+    plan = build_plan({"renamed": want()}, [renamed_in_tenant], snap(managed(key="no-pii")))
+    rekey, update = plan.items
+    assert (rekey.action, rekey.key, rekey.old_key, rekey.policy_id) == (
+        Action.REKEY, "renamed", "no-pii", ID1
+    )
+    assert update.action is Action.UPDATE and update.key == "renamed"
+    assert update.policy_id == ID1
+    assert update.origin is Origin.TENANT_DRIFT and update.needs_overwrite
+    assert plan.unmanaged == ()
+    assert plan.has_changes()
+
+
+def test_a_file_matching_neither_the_live_nor_the_baseline_name_is_not_rekeyed():
+    # The repo renamed both the folder and the display name. The new name matches neither
+    # the live name nor the baseline name, so this stays a CREATE + DELETE.
+    plan = build_plan({"renamed": want(name="Brand new")}, [live()], snap(managed(key="no-pii")))
+    assert sorted(i.action.value for i in plan.items) == ["CREATE", "DELETE"]
+
+
+def test_baseline_name_matching_never_takes_an_unmanaged_policy():
+    stranger = live(id=ID2, name="Stranger")
+    plan = build_plan({"renamed": want(name="Stranger")}, [stranger], None)
+    item = only_item(plan)
+    assert item.action is Action.ADOPT and item.policy_id == ID2
+
+
+def test_a_baseline_name_match_that_an_unmanaged_policy_also_has_is_ambiguous():
+    # The tenant renamed the managed policy and someone created an unrelated policy with
+    # the old name. Neither guess is safe: re-keying would rename the managed policy onto
+    # the stranger's name, and adopting would take a policy the repo never managed.
+    renamed = live(name="Renamed in the UI")
+    stranger = live(id=ID2)
+    with pytest.raises(ConfigError, match="ambiguous"):
+        build_plan({"renamed": want()}, [renamed, stranger], snap(managed(key="no-pii")))
+
+
+def test_two_orphans_with_the_same_baseline_name_are_not_guessed():
+    one = managed(key="old-a", node_id=ID1)
+    two = managed(key="old-b", node_id=ID2)
+    tenant = [live(id=ID1, name="X"), live(id=ID2, name="Y")]
+    plan = build_plan({"renamed": want()}, tenant, snap(one, two))
+    assert sorted(i.action.value for i in plan.items) == ["CREATE", "DELETE", "DELETE"]
+
+
+def test_a_rekey_with_a_baseline_name_that_is_gone_from_the_tenant_is_a_recreate_path():
+    # The orphan's policy is gone from the tenant: nothing to re-key to.
+    plan = build_plan({"renamed": want()}, [], snap(managed(key="no-pii")))
+    assert sorted(i.action.value for i in plan.items) == ["CREATE", "REFRESH"]
+
+
+def test_a_live_name_match_in_another_file_wins_over_a_baseline_name_match():
+    # "a" carries the orphan's old (baseline) name and sorts first; "z" carries its
+    # current live name. The live-name re-key must go to "z", whatever the file order.
+    tenant = [live(name="Renamed in the UI")]
+    files = {"a": want(), "z": want(name="Renamed in the UI")}
+    plan = build_plan(files, tenant, snap(managed(key="no-pii")))
+    rekey = plan.of(Action.REKEY)
+    assert [(i.key, i.policy_id) for i in rekey] == [("z", ID1)]
+    assert [i.key for i in plan.of(Action.CREATE)] == ["a"]
 ```
 
 - [ ] **Step 2: Run them and confirm they fail**
@@ -4738,7 +5047,13 @@ from enum import StrEnum
 
 from racpolicy.canon import CanonPolicy, LivePolicy
 from racpolicy.errors import ConfigError
-from racpolicy.flags import Flag, delete_flag, flags_for_change, flags_for_create
+from racpolicy.flags import (
+    Flag,
+    delete_flag,
+    flags_for_change,
+    flags_for_create,
+    flags_for_recreate,
+)
 from racpolicy.models import Source
 from racpolicy.snapshot import Snapshot, SnapshotPolicy
 
@@ -4852,6 +5167,7 @@ def _create_item(key: str, want: CanonPolicy) -> PlanItem:
 
 
 def _recreate_item(key: str, want: CanonPolicy, record: SnapshotPolicy) -> PlanItem:
+    assert record.baseline is not None  # the snapshot model requires it for a managed record
     return PlanItem(
         key,
         Action.RECREATE,
@@ -4859,7 +5175,7 @@ def _recreate_item(key: str, want: CanonPolicy, record: SnapshotPolicy) -> PlanI
         want=want,
         baseline=record.baseline,
         needs_overwrite=True,
-        flags=tuple(flags_for_create(want)),
+        flags=tuple(flags_for_recreate(record.baseline, want)),
     )
 
 
@@ -4921,6 +5237,7 @@ def build_plan(
     for item in live:
         if item.id not in managed_ids:
             unmanaged_by_name[item.policy.name.casefold()].append(item)
+    desired_names = {policy.name.casefold() for policy in desired.values()}
     items: list[PlanItem] = []
     claimed: set[str] = set()  # live IDs a file already accounts for
 
@@ -4936,6 +5253,35 @@ def build_plan(
             ):
                 return record
         return None
+
+    def orphan_by_baseline(name: str) -> SnapshotPolicy | None:
+        """An orphan whose baseline name matches: renamed in both the repo and the tenant.
+
+        Only an unambiguous match is used. If an unmanaged policy also carries the name,
+        neither re-keying nor adopting is a safe guess, so the run stops.
+        """
+        found = [
+            record
+            for record in managed.values()
+            if record.key not in desired
+            and record.id not in claimed
+            and record.id in live_by_id
+            and record.baseline is not None
+            and record.baseline.name.casefold() == name.casefold()
+            # a file carrying the live name re-keys this record by live name instead
+            and live_by_id[record.id].policy.name.casefold() not in desired_names
+        ]
+        if len(found) != 1:
+            return None
+        strangers = [m for m in unmanaged_by_name.get(name.casefold(), []) if m.id not in claimed]
+        if strangers:
+            ids = ", ".join(sorted(m.id for m in strangers))
+            raise ConfigError(
+                f"the name {name!r} is ambiguous: managed policy {found[0].id} was last "
+                f"applied with it and was renamed in the tenant, and unmanaged {ids} "
+                "also carries it; rename one of them"
+            )
+        return found[0]
 
     for key, want in desired.items():
         record = managed.get(key)
@@ -4961,7 +5307,7 @@ def build_plan(
                 items.append(item)
             continue
 
-        old = orphan_named(want.name)
+        old = orphan_named(want.name) or orphan_by_baseline(want.name)
         if old is not None:
             claimed.add(old.id)
             current = live_by_id[old.id]
@@ -5222,6 +5568,29 @@ def test_a_tenant_header_is_always_followed_by_a_deeper_line():
                 indent = len(line) - len(line.lstrip())
                 nxt = lines[i + 1]
                 assert len(nxt) - len(nxt.lstrip()) > indent
+
+
+def test_a_recreate_that_weakens_the_baseline_prints_its_weakenings_first():
+    snap = managed(status="ACTIVE", enforcementType="BLOCK", severity="CRITICAL")
+    change = want(
+        status="INACTIVE", enforcement="MONITOR", severity="LOW", rule={"instructions": "x"}
+    )
+    text = render_plan(build_plan({"no-pii": change}, [], snap))
+    assert "WEAKENING no-pii status: turned off: ACTIVE -> INACTIVE" in text
+    assert "WEAKENING no-pii enforcement: enforcement lowered: BLOCK -> MONITOR" in text
+    assert "WEAKENING no-pii severity: severity lowered: CRITICAL -> LOW" in text
+    assert "      - Flag prompts that contain personal data." in text
+    assert "      + x" in text
+    assert text.index("WEAKENING") < text.index("RULE CHANGED") < text.index("RECREATE no-pii")
+    assert "needs --overwrite-drift" in text
+
+
+def test_a_recreate_of_an_active_blocking_policy_prints_an_escalation():
+    snap = managed(status="ACTIVE", enforcementType="ASK_FALLBACK_TO_MONITOR")
+    change = want(status="ACTIVE", enforcement="ASK_FALLBACK_TO_MONITOR")
+    text = render_plan(build_plan({"no-pii": change}, [], snap))
+    assert "ESCALATION no-pii enforcement: created ACTIVE with ASK_FALLBACK_TO_MONITOR" in text
+    assert "RECREATE no-pii" in text and "needs --overwrite-drift" in text
 ```
 
 - [ ] **Step 2: Run them and confirm they fail**
@@ -5994,6 +6363,29 @@ def test_a_recreate_saved_before_an_error_with_failed_recovery_is_adopted_not_du
     fake.create_policies = real_create
     fake.list_policies = real_list
     assert_adopted_after_a_lost_recreate(fake, second, old_id)
+
+
+def test_an_update_with_an_empty_payload_never_advances_the_baseline(monkeypatch):
+    # The planner says the file differs from live, so an empty payload means update_input
+    # and the planner disagree. Recording baseline=want would hide a change never written.
+    import racpolicy.apply as apply_module
+    from racpolicy.errors import PipelineError
+
+    fake = FakeTenant()
+    first, _ = run(fake, {"no-pii": {}})
+    monkeypatch.setattr(apply_module, "update_input", lambda *args: None)
+    saved = []
+    with pytest.raises(PipelineError, match="no-pii: the plan says it differs"):
+        live = [live_from_api(node) for node in fake.list_policies()]
+        snapshot = merge_capture(first.snapshot, live, NO_NAMES, TENANT, NOW)
+        plan = build_plan(canon_map({"no-pii": {"severity": "LOW"}}), live, snapshot)
+        apply_plan(
+            fake, plan, snapshot, first.snapshot, NO_NAMES,
+            allow_delete=False, overwrite_drift=False, save=saved.append, now=lambda: NOW,
+        )
+    assert fake.update_batches == []
+    for written in saved:
+        assert written.managed()["no-pii"].baseline.severity.value == "HIGH"
 ```
 
 - [ ] **Step 3: Run them and confirm they fail**
@@ -6014,7 +6406,7 @@ from typing import Any
 
 from racpolicy.canon import CanonPolicy, LivePolicy
 from racpolicy.client import MAX_BATCH, ItemResult
-from racpolicy.errors import ApiError
+from racpolicy.errors import ApiError, PipelineError
 from racpolicy.models import Source
 from racpolicy.normalize import create_input, live_from_api, update_input
 from racpolicy.plan import Action, Plan, PlanItem
@@ -6208,11 +6600,15 @@ def _update_batch(
         assert item.policy_id is not None and item.live is not None and item.want is not None
         payload = update_input(item.policy_id, item.live, item.want)
         if payload is None:
-            state.put(state.managed_record(item.key, item.policy_id, item.want))
-            outcomes.append(Outcome(item.key, item.action, True, "already up to date"))
-        else:
-            payloads.append(payload)
-            sending.append(item)
+            # The planner only sends items whose file differs from live, so an empty
+            # payload is a bug. Recording baseline=want here would hide a change that
+            # was never written; stop before this batch sends anything.
+            raise PipelineError(
+                f"{item.key}: the plan says it differs from the tenant, but no update "
+                "fields were found; nothing was sent and its baseline was not changed"
+            )
+        payloads.append(payload)
+        sending.append(item)
     if sending:
         try:
             results = client.update_policies(payloads)
@@ -7292,6 +7688,31 @@ def test_codeowners_covers_the_security_relevant_paths():
 def test_dependabot_covers_actions_and_pip():
     data = yaml.safe_load((ROOT / ".github" / "dependabot.yml").read_text())
     assert {u["package-ecosystem"] for u in data["updates"]} == {"github-actions", "pip"}
+
+
+def _checkouts(name):
+    return [s for s in steps(ROOT / ".github/workflows" / name)
+            if s.get("uses", "").startswith("actions/checkout")]
+
+
+@pytest.mark.parametrize("name", ["apply.yml", "apply-force.yml"])
+def test_writers_check_out_main_so_a_queued_run_sees_the_previous_snapshot(name):
+    # The writers share one concurrency group, so the next run starts after the
+    # previous run pushed its snapshot. Checking out the triggering commit instead
+    # would plan from a stale snapshot and conflict on state/ during the rebase.
+    checkouts = _checkouts(name)
+    assert len(checkouts) == 1
+    assert checkouts[0]["with"]["ref"] == "main"
+    group = workflow(name)["concurrency"]
+    assert group == {"group": "policy-writes-dev", "cancel-in-progress": False}
+
+
+@pytest.mark.parametrize("name", ["plan.yml", "check.yml"])
+def test_read_only_workflows_keep_the_default_checkout_ref(name):
+    checkouts = _checkouts(name)
+    assert len(checkouts) == 1
+    assert "ref" not in checkouts[0].get("with", {})
+    assert "concurrency" not in workflow(name)
 `````
 
 - [ ] **Step 2: Run them and confirm they fail**
@@ -7402,6 +7823,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # main, not the triggering commit: the concurrency group queues writers, so
+          # this run must start from the snapshot the previous run pushed.
+          ref: main
           persist-credentials: true
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -7463,6 +7887,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # main, not the triggering commit: the concurrency group queues writers, so
+          # this run must start from the snapshot the previous run pushed.
+          ref: main
           persist-credentials: true
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -7546,7 +7973,8 @@ Expected: no output. If `actionlint` is not installed (`brew install actionlint`
 The workflows assume the GitHub settings below. They are written from the spec
 (section 12) and from general knowledge of how GitHub behaves; **check each against
 GitHub's current documentation for your organisation before relying on it**, and
-record anything that differs in `docs/api-findings.md`.
+record anything that differs in `docs/api-findings.md`. None of these settings has been
+configured or tested for this repository, and GitHub's behaviour for each is not verified.
 
 ## Environments
 
@@ -7557,6 +7985,12 @@ Create three environments in the repository settings.
 | `dev-read` | `plan.yml`, `check.yml` | `RAC_DEV_CLIENT_ID`, `RAC_DEV_CLIENT_SECRET` for a **read-only** service account | any (main only if the account can write; see below) | none |
 | `dev-apply` | `apply.yml` | the same two names, for the **write** service account | `main` only | none |
 | `dev-force` | `apply-force.yml` | the same two names, for the write service account | `main` only | at least one required reviewer |
+
+For `dev-force`, also turn on **Prevent self-review** for its required reviewers.
+Without it, the person who dispatches apply-force with `allow_delete` can approve their
+own run, which archives policies and dismisses their alerts with no second person. The
+spec requires an approving reviewer for `dev-force`, and that means someone other than
+the person who started the run.
 
 Why: a pull request can edit a workflow or `src/`, and `plan.yml` runs that edited code
 with `dev-read`'s secrets. The write secrets are only released to runs of `main`, so a
@@ -7583,8 +8017,22 @@ and accept that `check.yml` then also runs only from
 `main`. Otherwise anyone who can push a branch could run either workflow from that branch
 with edited code and obtain a credential that can write.
 
+Switching `plan.yml` to `workflow_dispatch` also means removing the job's
+`if: github.event.pull_request.head.repo.full_name == github.repository`. That
+condition reads pull request data, which a manual run does not have, so the job would
+always be skipped. Update `test_plan_skips_pull_requests_from_forks` in
+`tests/test_workflows.py` in the same change.
+
 Use separate service accounts for dev and prod, and give each only the permissions
 listed in `docs/permissions.md`.
+
+## Pull requests from forks
+
+Keep **Send secrets to workflows from fork pull requests** turned off (repository
+settings, Actions). That setting is what withholds `dev-read`'s secrets from a fork's
+pull request. The fork check in `plan.yml` only skips the job early; it does not stop a
+fork's edited workflow from asking for secrets. The spec relies on fork pull requests
+getting no secrets.
 
 ## Branch protection on `main`
 
@@ -7612,12 +8060,34 @@ the result in `docs/api-findings.md`. The conditions:
   permission.
 - Keep `[skip ci]` in the snapshot commit message, because pushes made with an App token
   can trigger workflows.
+- Mint the App token only in the commit step, after apply has finished, and give it to
+  that step's push alone. Do not route it through `actions/checkout` with
+  `persist-credentials`, which would leave a token that can bypass `main`'s protection in
+  `.git/config` while apply runs code that handles untrusted input (rule text from the
+  repo and responses from the tenant).
+- Limit who can manage the App (organisation owners and App managers). Anyone who can
+  manage the App can generate a new private key, and that key can push to `main`.
 
 This needs code changes, not only settings: an App-token step pinned to a full commit SHA
 in both apply workflows, the checkout and push steps changed to use that token instead of
 `GITHUB_TOKEN`, and `tests/test_workflows.py` updated to match (its checkout and
-commit-step tests). Until that is done, the apply workflows' push to a protected `main` is
-rejected and the job goes red; the snapshot recovers on the next successful run.
+commit-step tests). **None of this is built yet.**
+
+Until it is built and verified, every push the apply workflows make to a protected `main`
+is rejected and the job goes red. No run can record the snapshot, so a later run does not
+fix it either:
+
+- Each policy the pipeline updates keeps its old baseline in the committed snapshot.
+- The next edit to that policy then reads as "both changed" and is skipped, and the run
+  goes red again.
+- Clearing that with apply-force and `--overwrite-drift` every time would teach operators
+  to overwrite drift routinely. That defeats the drift gate, because a change made
+  directly in the tenant would no longer be caught.
+
+So do not rely on the apply workflows on a protected `main` until the App-token change is
+built and you have verified, against GitHub's current documentation and a test
+repository, that its push is accepted. The snapshot is only correct again after the first
+push that succeeds.
 
 Do not keep the snapshot on a branch that anyone who can push branches can write to. The
 snapshot decides which tenant policy each file manages and what counts as drift, so
@@ -7774,6 +8244,32 @@ def test_every_documented_command_is_in_the_cli_help():
     assert result.exit_code == 0
     for command in COMMANDS:
         assert command in result.output
+
+
+def _security_guide():
+    return " ".join((ROOT / "docs" / "security-setup.md").read_text().split())
+
+
+def test_the_security_guide_does_not_promise_recovery_before_the_app_token_exists():
+    text = _security_guide()
+    assert "recovers on the next successful run" not in text
+    assert "every push" in text and "rejected" in text
+    assert "do not rely on the apply workflows" in text
+
+
+def test_the_security_guide_names_the_settings_the_spec_controls_depend_on():
+    text = _security_guide()
+    assert "Prevent self-review" in text
+    assert "Send secrets to workflows from fork pull requests" in text
+    assert "GITHUB_TOKEN" in text and "bypass" in text
+    assert "not verified" in text or "unverified" in text
+
+
+def test_the_security_guide_covers_switching_plan_and_minting_the_app_token():
+    text = _security_guide()
+    assert "test_plan_skips_pull_requests_from_forks" in text
+    assert "commit step" in text and "persist-credentials" in text
+    assert "manage the App" in text
 ````
 
 - [ ] **Step 2: Run them and confirm they fail**
