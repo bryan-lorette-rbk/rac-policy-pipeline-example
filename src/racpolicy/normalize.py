@@ -25,11 +25,22 @@ def _locations(error: ValidationError, prefix: str = "") -> list[str]:
     return [prefix + ".".join(str(part) for part in e["loc"]) for e in error.errors()]
 
 
+def _is_id(value: Any) -> bool:
+    """An identifier from the server: a non-empty string. Never coerced with str()."""
+    return isinstance(value, str) and bool(value.strip())
+
+
 def _target_from_api(raw: dict[str, Any] | None, name: str) -> CanonTarget | None:
     if not raw:
         return None
+    ids = raw.get("ids")
+    if ids is None:
+        ids = []
+    if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
+        # A string would otherwise be split into characters.
+        raise _Fields([f"scope.{name}.ids"])
     try:
-        return CanonTarget(mode=raw["mode"], ids=tuple(str(i) for i in raw.get("ids") or ()))
+        return CanonTarget(mode=raw["mode"], ids=tuple(ids))
     except ValidationError as error:
         raise _Fields(_locations(error, f"scope.{name}.")) from None
 
@@ -101,8 +112,11 @@ def live_from_api(node: dict[str, Any]) -> LivePolicy:
             source = Source(node["source"])
         except ValueError:
             raise _Fields(["source"]) from None
+        raw_id = node["id"]
+        if not _is_id(raw_id):
+            raise _Fields(["id"])
         return LivePolicy(
-            id=str(node["id"]),
+            id=raw_id,
             source=source,
             is_added_to_account=bool(node.get("isAddedToAccount", True)),
             policy=policy,

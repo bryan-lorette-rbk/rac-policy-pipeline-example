@@ -8,7 +8,7 @@ from typing import Any
 
 from racpolicy.canon import CanonPolicy, LivePolicy
 from racpolicy.client import MAX_BATCH, ItemResult
-from racpolicy.errors import ApiError
+from racpolicy.errors import ApiError, PipelineError
 from racpolicy.models import Source
 from racpolicy.normalize import create_input, live_from_api, update_input
 from racpolicy.plan import Action, Plan, PlanItem
@@ -202,11 +202,15 @@ def _update_batch(
         assert item.policy_id is not None and item.live is not None and item.want is not None
         payload = update_input(item.policy_id, item.live, item.want)
         if payload is None:
-            state.put(state.managed_record(item.key, item.policy_id, item.want))
-            outcomes.append(Outcome(item.key, item.action, True, "already up to date"))
-        else:
-            payloads.append(payload)
-            sending.append(item)
+            # The planner only sends items whose file differs from live, so an empty
+            # payload is a bug. Recording baseline=want here would hide a change that
+            # was never written; stop before this batch sends anything.
+            raise PipelineError(
+                f"{item.key}: the plan says it differs from the tenant, but no update "
+                "fields were found; nothing was sent and its baseline was not changed"
+            )
+        payloads.append(payload)
+        sending.append(item)
     if sending:
         try:
             results = client.update_policies(payloads)

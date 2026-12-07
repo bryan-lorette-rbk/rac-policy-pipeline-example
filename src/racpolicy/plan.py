@@ -12,7 +12,13 @@ from enum import StrEnum
 
 from racpolicy.canon import CanonPolicy, LivePolicy
 from racpolicy.errors import ConfigError
-from racpolicy.flags import Flag, delete_flag, flags_for_change, flags_for_create
+from racpolicy.flags import (
+    Flag,
+    delete_flag,
+    flags_for_change,
+    flags_for_create,
+    flags_for_recreate,
+)
 from racpolicy.models import Source
 from racpolicy.snapshot import Snapshot, SnapshotPolicy
 
@@ -126,6 +132,7 @@ def _create_item(key: str, want: CanonPolicy) -> PlanItem:
 
 
 def _recreate_item(key: str, want: CanonPolicy, record: SnapshotPolicy) -> PlanItem:
+    assert record.baseline is not None  # the snapshot model requires it for a managed record
     return PlanItem(
         key,
         Action.RECREATE,
@@ -133,7 +140,7 @@ def _recreate_item(key: str, want: CanonPolicy, record: SnapshotPolicy) -> PlanI
         want=want,
         baseline=record.baseline,
         needs_overwrite=True,
-        flags=tuple(flags_for_create(want)),
+        flags=tuple(flags_for_recreate(record.baseline, want)),
     )
 
 
@@ -195,6 +202,7 @@ def build_plan(
     for item in live:
         if item.id not in managed_ids:
             unmanaged_by_name[item.policy.name.casefold()].append(item)
+    desired_names = {policy.name.casefold() for policy in desired.values()}
     items: list[PlanItem] = []
     claimed: set[str] = set()  # live IDs a file already accounts for
 
@@ -210,6 +218,35 @@ def build_plan(
             ):
                 return record
         return None
+
+    def orphan_by_baseline(name: str) -> SnapshotPolicy | None:
+        """An orphan whose baseline name matches: renamed in both the repo and the tenant.
+
+        Only an unambiguous match is used. If an unmanaged policy also carries the name,
+        neither re-keying nor adopting is a safe guess, so the run stops.
+        """
+        found = [
+            record
+            for record in managed.values()
+            if record.key not in desired
+            and record.id not in claimed
+            and record.id in live_by_id
+            and record.baseline is not None
+            and record.baseline.name.casefold() == name.casefold()
+            # a file carrying the live name re-keys this record by live name instead
+            and live_by_id[record.id].policy.name.casefold() not in desired_names
+        ]
+        if len(found) != 1:
+            return None
+        strangers = [m for m in unmanaged_by_name.get(name.casefold(), []) if m.id not in claimed]
+        if strangers:
+            ids = ", ".join(sorted(m.id for m in strangers))
+            raise ConfigError(
+                f"the name {name!r} is ambiguous: managed policy {found[0].id} was last "
+                f"applied with it and was renamed in the tenant, and unmanaged {ids} "
+                "also carries it; rename one of them"
+            )
+        return found[0]
 
     for key, want in desired.items():
         record = managed.get(key)
@@ -235,7 +272,7 @@ def build_plan(
                 items.append(item)
             continue
 
-        old = orphan_named(want.name)
+        old = orphan_named(want.name) or orphan_by_baseline(want.name)
         if old is not None:
             claimed.add(old.id)
             current = live_by_id[old.id]

@@ -3,7 +3,8 @@
 The workflows assume the GitHub settings below. They are written from the spec
 (section 12) and from general knowledge of how GitHub behaves; **check each against
 GitHub's current documentation for your organisation before relying on it**, and
-record anything that differs in `docs/api-findings.md`.
+record anything that differs in `docs/api-findings.md`. None of these settings has been
+configured or tested for this repository, and GitHub's behaviour for each is not verified.
 
 ## Environments
 
@@ -14,6 +15,12 @@ Create three environments in the repository settings.
 | `dev-read` | `plan.yml`, `check.yml` | `RAC_DEV_CLIENT_ID`, `RAC_DEV_CLIENT_SECRET` for a **read-only** service account | any (main only if the account can write; see below) | none |
 | `dev-apply` | `apply.yml` | the same two names, for the **write** service account | `main` only | none |
 | `dev-force` | `apply-force.yml` | the same two names, for the write service account | `main` only | at least one required reviewer |
+
+For `dev-force`, also turn on **Prevent self-review** for its required reviewers.
+Without it, the person who dispatches apply-force with `allow_delete` can approve their
+own run, which archives policies and dismisses their alerts with no second person. The
+spec requires an approving reviewer for `dev-force`, and that means someone other than
+the person who started the run.
 
 Why: a pull request can edit a workflow or `src/`, and `plan.yml` runs that edited code
 with `dev-read`'s secrets. The write secrets are only released to runs of `main`, so a
@@ -40,8 +47,22 @@ and accept that `check.yml` then also runs only from
 `main`. Otherwise anyone who can push a branch could run either workflow from that branch
 with edited code and obtain a credential that can write.
 
+Switching `plan.yml` to `workflow_dispatch` also means removing the job's
+`if: github.event.pull_request.head.repo.full_name == github.repository`. That
+condition reads pull request data, which a manual run does not have, so the job would
+always be skipped. Update `test_plan_skips_pull_requests_from_forks` in
+`tests/test_workflows.py` in the same change.
+
 Use separate service accounts for dev and prod, and give each only the permissions
 listed in `docs/permissions.md`.
+
+## Pull requests from forks
+
+Keep **Send secrets to workflows from fork pull requests** turned off (repository
+settings, Actions). That setting is what withholds `dev-read`'s secrets from a fork's
+pull request. The fork check in `plan.yml` only skips the job early; it does not stop a
+fork's edited workflow from asking for secrets. The spec relies on fork pull requests
+getting no secrets.
 
 ## Branch protection on `main`
 
@@ -69,12 +90,34 @@ the result in `docs/api-findings.md`. The conditions:
   permission.
 - Keep `[skip ci]` in the snapshot commit message, because pushes made with an App token
   can trigger workflows.
+- Mint the App token only in the commit step, after apply has finished, and give it to
+  that step's push alone. Do not route it through `actions/checkout` with
+  `persist-credentials`, which would leave a token that can bypass `main`'s protection in
+  `.git/config` while apply runs code that handles untrusted input (rule text from the
+  repo and responses from the tenant).
+- Limit who can manage the App (organisation owners and App managers). Anyone who can
+  manage the App can generate a new private key, and that key can push to `main`.
 
 This needs code changes, not only settings: an App-token step pinned to a full commit SHA
 in both apply workflows, the checkout and push steps changed to use that token instead of
 `GITHUB_TOKEN`, and `tests/test_workflows.py` updated to match (its checkout and
-commit-step tests). Until that is done, the apply workflows' push to a protected `main` is
-rejected and the job goes red; the snapshot recovers on the next successful run.
+commit-step tests). **None of this is built yet.**
+
+Until it is built and verified, every push the apply workflows make to a protected `main`
+is rejected and the job goes red. No run can record the snapshot, so a later run does not
+fix it either:
+
+- Each policy the pipeline updates keeps its old baseline in the committed snapshot.
+- The next edit to that policy then reads as "both changed" and is skipped, and the run
+  goes red again.
+- Clearing that with apply-force and `--overwrite-drift` every time would teach operators
+  to overwrite drift routinely. That defeats the drift gate, because a change made
+  directly in the tenant would no longer be caught.
+
+So do not rely on the apply workflows on a protected `main` until the App-token change is
+built and you have verified, against GitHub's current documentation and a test
+repository, that its push is accepted. The snapshot is only correct again after the first
+push that succeeds.
 
 Do not keep the snapshot on a branch that anyone who can push branches can write to. The
 snapshot decides which tenant policy each file manages and what counts as drift, so

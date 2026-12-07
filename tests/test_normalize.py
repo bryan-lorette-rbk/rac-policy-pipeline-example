@@ -229,3 +229,35 @@ def test_an_error_for_a_bad_scope_mode_does_not_echo_the_server_value(secret):
     with pytest.raises(ApiError) as error:
         canon_from_api(node)
     _assert_clean(error, "scope.agents.mode")
+
+
+# M2: identity fields from the server are validated, never coerced.
+@pytest.mark.parametrize("bad", [None, 123, "", "   ", ["x"]], ids=repr)
+def test_a_policy_id_that_is_not_a_non_empty_string_is_an_api_error(bad):
+    with pytest.raises(ApiError, match="invalid fields: id") as error:
+        live_from_api(api_node(id=bad))
+    assert "None" not in str(error.value) and "123" not in str(error.value)
+
+
+def test_a_missing_policy_id_is_an_api_error():
+    node = {k: v for k, v in api_node().items() if k != "id"}
+    with pytest.raises(ApiError, match="missing key 'id'"):
+        live_from_api(node)
+
+
+@pytest.mark.parametrize(
+    "ids",
+    ["abc", {"a": 1}, 7, [AGENT, 5], [AGENT, None]],
+    ids=["string", "dict", "int", "int-member", "null-member"],
+)
+def test_scope_ids_must_be_a_list_of_strings(ids):
+    node = api_node(scope={"agents": {"mode": "ONLY", "ids": ids}, "tools": None})
+    with pytest.raises(ApiError, match="invalid fields: scope.agents.ids"):
+        canon_from_api(node)
+
+
+def test_a_bad_scope_ids_error_does_not_echo_the_server_value(secret):
+    node = api_node(scope={"agents": None, "tools": {"mode": "ONLY", "ids": secret}})
+    with pytest.raises(ApiError) as error:
+        canon_from_api(node)
+    _assert_clean(error, "scope.tools.ids")

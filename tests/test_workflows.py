@@ -211,3 +211,28 @@ def test_codeowners_covers_the_security_relevant_paths():
 def test_dependabot_covers_actions_and_pip():
     data = yaml.safe_load((ROOT / ".github" / "dependabot.yml").read_text())
     assert {u["package-ecosystem"] for u in data["updates"]} == {"github-actions", "pip"}
+
+
+def _checkouts(name):
+    return [s for s in steps(ROOT / ".github/workflows" / name)
+            if s.get("uses", "").startswith("actions/checkout")]
+
+
+@pytest.mark.parametrize("name", ["apply.yml", "apply-force.yml"])
+def test_writers_check_out_main_so_a_queued_run_sees_the_previous_snapshot(name):
+    # The writers share one concurrency group, so the next run starts after the
+    # previous run pushed its snapshot. Checking out the triggering commit instead
+    # would plan from a stale snapshot and conflict on state/ during the rebase.
+    checkouts = _checkouts(name)
+    assert len(checkouts) == 1
+    assert checkouts[0]["with"]["ref"] == "main"
+    group = workflow(name)["concurrency"]
+    assert group == {"group": "policy-writes-dev", "cancel-in-progress": False}
+
+
+@pytest.mark.parametrize("name", ["plan.yml", "check.yml"])
+def test_read_only_workflows_keep_the_default_checkout_ref(name):
+    checkouts = _checkouts(name)
+    assert len(checkouts) == 1
+    assert "ref" not in checkouts[0].get("with", {})
+    assert "concurrency" not in workflow(name)

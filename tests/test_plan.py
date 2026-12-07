@@ -271,3 +271,132 @@ def test_a_vanished_policy_never_adopts_a_same_named_built_in():
     built_in = live(id=ID2, source="BUILT_IN", naturalLanguageRule=None)
     item = only_item(build_plan({"no-pii": want()}, [built_in], snap(managed())))
     assert item.action is Action.RECREATE and item.needs_overwrite
+
+
+# I1: a recreate compares the baseline to the file (spec section 9), and keeps the
+# create-time ESCALATION because the tenant currently has nothing.
+STRONG = {"status": "ACTIVE", "enforcementType": "BLOCK", "severity": "CRITICAL"}
+
+
+def _recreate(file_policy, **baseline):
+    plan = build_plan({"no-pii": file_policy}, [], snap(managed(**baseline)))
+    item = only_item(plan)
+    assert item.action is Action.RECREATE and item.needs_overwrite
+    assert plan.has_changes()
+    return item
+
+
+def test_a_recreate_that_weakens_the_baseline_carries_weakening_flags():
+    item = _recreate(want(status="INACTIVE", enforcement="MONITOR", severity="LOW"), **STRONG)
+    pairs = [(f.kind, f.field) for f in item.flags]
+    assert pairs == [
+        (FlagKind.WEAKENING, "enforcement"),
+        (FlagKind.WEAKENING, "severity"),
+        (FlagKind.WEAKENING, "status"),
+    ]
+
+
+def test_a_recreate_with_an_edited_rule_shows_the_baseline_text_as_before():
+    item = _recreate(want(rule={"instructions": "Flag nothing."}))
+    rule = [f for f in item.flags if f.kind is FlagKind.RULE_CHANGED]
+    assert [f.field for f in rule] == ["rule.instructions"]
+    assert rule[0].before == "Flag prompts that contain personal data."
+    assert rule[0].after == "Flag nothing."
+
+
+def test_a_recreate_with_an_unchanged_inactive_policy_carries_no_flags():
+    assert _recreate(want()).flags == ()
+
+
+@pytest.mark.parametrize(
+    "enforcement", ["BLOCK", "ASK_FALLBACK_TO_BLOCK", "ASK_FALLBACK_TO_MONITOR"]
+)
+def test_recreating_an_unchanged_active_interrupting_policy_is_an_escalation(enforcement):
+    item = _recreate(
+        want(status="ACTIVE", enforcement=enforcement), status="ACTIVE", enforcementType=enforcement
+    )
+    assert [(f.kind, f.field) for f in item.flags] == [(FlagKind.ESCALATION, "enforcement")]
+
+
+def test_recreating_an_active_monitor_policy_is_not_an_escalation():
+    item = _recreate(want(status="ACTIVE"), status="ACTIVE")
+    assert item.flags == ()
+
+
+def test_a_recreate_that_raises_enforcement_carries_one_enforcement_escalation():
+    item = _recreate(want(status="ACTIVE", enforcement="BLOCK"), status="ACTIVE")
+    pairs = [(f.kind, f.field) for f in item.flags]
+    assert pairs == [(FlagKind.ESCALATION, "enforcement")]
+    assert "raised" in item.flags[0].detail
+
+
+def test_a_recreate_that_turns_a_blocking_policy_on_flags_status_and_enforcement():
+    item = _recreate(
+        want(status="ACTIVE", enforcement="BLOCK"), status="INACTIVE", enforcementType="BLOCK"
+    )
+    pairs = [(f.kind, f.field) for f in item.flags]
+    assert pairs == [(FlagKind.ESCALATION, "enforcement"), (FlagKind.ESCALATION, "status")]
+
+
+# M3: a folder renamed in the repo and a display name renamed in the tenant.
+def test_a_rename_on_both_sides_is_a_rekey_and_a_drifted_update_not_create_and_delete():
+    renamed_in_tenant = live(name="Renamed in the UI")
+    plan = build_plan({"renamed": want()}, [renamed_in_tenant], snap(managed(key="no-pii")))
+    rekey, update = plan.items
+    assert (rekey.action, rekey.key, rekey.old_key, rekey.policy_id) == (
+        Action.REKEY, "renamed", "no-pii", ID1
+    )
+    assert update.action is Action.UPDATE and update.key == "renamed"
+    assert update.policy_id == ID1
+    assert update.origin is Origin.TENANT_DRIFT and update.needs_overwrite
+    assert plan.unmanaged == ()
+    assert plan.has_changes()
+
+
+def test_a_file_matching_neither_the_live_nor_the_baseline_name_is_not_rekeyed():
+    # The repo renamed both the folder and the display name. The new name matches neither
+    # the live name nor the baseline name, so this stays a CREATE + DELETE.
+    plan = build_plan({"renamed": want(name="Brand new")}, [live()], snap(managed(key="no-pii")))
+    assert sorted(i.action.value for i in plan.items) == ["CREATE", "DELETE"]
+
+
+def test_baseline_name_matching_never_takes_an_unmanaged_policy():
+    stranger = live(id=ID2, name="Stranger")
+    plan = build_plan({"renamed": want(name="Stranger")}, [stranger], None)
+    item = only_item(plan)
+    assert item.action is Action.ADOPT and item.policy_id == ID2
+
+
+def test_a_baseline_name_match_that_an_unmanaged_policy_also_has_is_ambiguous():
+    # The tenant renamed the managed policy and someone created an unrelated policy with
+    # the old name. Neither guess is safe: re-keying would rename the managed policy onto
+    # the stranger's name, and adopting would take a policy the repo never managed.
+    renamed = live(name="Renamed in the UI")
+    stranger = live(id=ID2)
+    with pytest.raises(ConfigError, match="ambiguous"):
+        build_plan({"renamed": want()}, [renamed, stranger], snap(managed(key="no-pii")))
+
+
+def test_two_orphans_with_the_same_baseline_name_are_not_guessed():
+    one = managed(key="old-a", node_id=ID1)
+    two = managed(key="old-b", node_id=ID2)
+    tenant = [live(id=ID1, name="X"), live(id=ID2, name="Y")]
+    plan = build_plan({"renamed": want()}, tenant, snap(one, two))
+    assert sorted(i.action.value for i in plan.items) == ["CREATE", "DELETE", "DELETE"]
+
+
+def test_a_rekey_with_a_baseline_name_that_is_gone_from_the_tenant_is_a_recreate_path():
+    # The orphan's policy is gone from the tenant: nothing to re-key to.
+    plan = build_plan({"renamed": want()}, [], snap(managed(key="no-pii")))
+    assert sorted(i.action.value for i in plan.items) == ["CREATE", "REFRESH"]
+
+
+def test_a_live_name_match_in_another_file_wins_over_a_baseline_name_match():
+    # "a" carries the orphan's old (baseline) name and sorts first; "z" carries its
+    # current live name. The live-name re-key must go to "z", whatever the file order.
+    tenant = [live(name="Renamed in the UI")]
+    files = {"a": want(), "z": want(name="Renamed in the UI")}
+    plan = build_plan(files, tenant, snap(managed(key="no-pii")))
+    rekey = plan.of(Action.REKEY)
+    assert [(i.key, i.policy_id) for i in rekey] == [("z", ID1)]
+    assert [i.key for i in plan.of(Action.CREATE)] == ["a"]

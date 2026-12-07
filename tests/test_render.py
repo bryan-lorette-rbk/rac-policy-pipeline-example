@@ -198,3 +198,26 @@ def test_a_tenant_header_is_always_followed_by_a_deeper_line():
                 indent = len(line) - len(line.lstrip())
                 nxt = lines[i + 1]
                 assert len(nxt) - len(nxt.lstrip()) > indent
+
+
+def test_a_recreate_that_weakens_the_baseline_prints_its_weakenings_first():
+    snap = managed(status="ACTIVE", enforcementType="BLOCK", severity="CRITICAL")
+    change = want(
+        status="INACTIVE", enforcement="MONITOR", severity="LOW", rule={"instructions": "x"}
+    )
+    text = render_plan(build_plan({"no-pii": change}, [], snap))
+    assert "WEAKENING no-pii status: turned off: ACTIVE -> INACTIVE" in text
+    assert "WEAKENING no-pii enforcement: enforcement lowered: BLOCK -> MONITOR" in text
+    assert "WEAKENING no-pii severity: severity lowered: CRITICAL -> LOW" in text
+    assert "      - Flag prompts that contain personal data." in text
+    assert "      + x" in text
+    assert text.index("WEAKENING") < text.index("RULE CHANGED") < text.index("RECREATE no-pii")
+    assert "needs --overwrite-drift" in text
+
+
+def test_a_recreate_of_an_active_blocking_policy_prints_an_escalation():
+    snap = managed(status="ACTIVE", enforcementType="ASK_FALLBACK_TO_MONITOR")
+    change = want(status="ACTIVE", enforcement="ASK_FALLBACK_TO_MONITOR")
+    text = render_plan(build_plan({"no-pii": change}, [], snap))
+    assert "ESCALATION no-pii enforcement: created ACTIVE with ASK_FALLBACK_TO_MONITOR" in text
+    assert "RECREATE no-pii" in text and "needs --overwrite-drift" in text

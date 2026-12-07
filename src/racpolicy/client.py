@@ -1,5 +1,6 @@
 """GraphQL transport and the API operations. The only module that knows GraphQL."""
 
+import re
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -13,6 +14,7 @@ PAGE_SIZE = 100
 MAX_PAGES = 1000
 MAX_BATCH = 100
 LOOKUP_CHUNK = 50
+_TOKEN = re.compile(r"[\x21-\x7e]+")  # visible ASCII only: no whitespace or control characters
 
 _POLICY_FIELDS = """
   id name description status enforcementType severity source
@@ -88,6 +90,21 @@ def _error_text(error: Any) -> str:
     return "<non-text error>"
 
 
+def _node_id(node: Any) -> str:
+    """The id a node is keyed by. A null or non-string id raises instead of becoming 'None'."""
+    value = node["id"]
+    if not isinstance(value, str) or not value.strip():
+        raise TypeError("id")
+    return value
+
+
+def _success(value: Any) -> bool:
+    """isSuccessful must be a JSON boolean. The string "false" is not a success."""
+    if not isinstance(value, bool):
+        raise TypeError("isSuccessful")
+    return value
+
+
 def _chunks(values: Sequence[Any], size: int) -> Iterator[Sequence[Any]]:
     for start in range(0, len(values), size):
         yield values[start : start + size]
@@ -154,7 +171,9 @@ class GraphClient:
             token = response.json()["access_token"]
         except (ValueError, RecursionError, KeyError, TypeError):
             raise _fail("token response had no access_token") from None
-        if not isinstance(token, str) or not token:
+        if not isinstance(token, str) or not _TOKEN.fullmatch(token):
+            # Whitespace or a control character would break the bearer header and, through
+            # ::add-mask::, could inject a second workflow command.
             raise _fail("token response had no access_token")
         announce_token(token)
         self._token = token
@@ -211,7 +230,7 @@ class GraphClient:
         for chunk in _chunks(sorted(set(values)), LOOKUP_CHUNK):
             for node in self._paged(query, field, {"filter": {key: list(chunk)}}):
                 try:
-                    found[str(node["id"])] = node
+                    found[_node_id(node)] = node
                 except (KeyError, TypeError):
                     raise _fail(f"unexpected response shape for {field}") from None
         return list(found.values())
@@ -227,7 +246,7 @@ class GraphClient:
             filter_ = {**base, **({"names": list(group)} if group else {})}
             nodes = self._paged(LIST_POLICIES, "agentCloudPolicies", {"filter": filter_ or None})
             try:
-                found.update({str(node["id"]): node for node in nodes})
+                found.update({_node_id(node): node for node in nodes})
             except (KeyError, TypeError):
                 raise _fail("unexpected response shape for agentCloudPolicies") from None
         return list(found.values())
@@ -262,7 +281,7 @@ class GraphClient:
                 ItemResult(
                     index=int(item["index"]),
                     policy_id=item.get("policyId"),
-                    ok=bool(item["isSuccessful"]),
+                    ok=_success(item["isSuccessful"]),
                     error_type=item.get("errorType"),
                     error_message=item.get("errorMessage"),
                 )

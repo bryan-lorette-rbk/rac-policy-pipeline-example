@@ -59,20 +59,22 @@ def test_turning_a_policy_on_is_an_escalation():
     assert kinds(make(status="INACTIVE"), make(status="ACTIVE")) == ["ESCALATION"]
 
 
-@pytest.mark.parametrize(
-    ("before", "after", "expected"),
-    [
-        ("BLOCK", "MONITOR", "WEAKENING"),
-        ("BLOCK", "ASK_FALLBACK_TO_BLOCK", "WEAKENING"),
-        ("ASK_FALLBACK_TO_BLOCK", "ASK_FALLBACK_TO_MONITOR", "WEAKENING"),
-        ("ASK_FALLBACK_TO_MONITOR", "MONITOR", "WEAKENING"),
-        ("MONITOR", "BLOCK", "ESCALATION"),
-        ("MONITOR", "ASK_FALLBACK_TO_MONITOR", "ESCALATION"),
-        ("ASK_FALLBACK_TO_MONITOR", "ASK_FALLBACK_TO_BLOCK", "ESCALATION"),
-    ],
-)
-def test_enforcement_moves_follow_the_rank(before, after, expected):
-    assert kinds(make(enforcement=before), make(enforcement=after)) == [expected]
+ORDER = ["MONITOR", "ASK_FALLBACK_TO_MONITOR", "ASK_FALLBACK_TO_BLOCK", "BLOCK"]
+PAIRS = [(b, a) for b in ORDER for a in ORDER if b != a]
+
+
+def test_all_twelve_ordered_enforcement_pairs_are_covered():
+    assert len(PAIRS) == 12
+
+
+@pytest.mark.parametrize(("before", "after"), PAIRS, ids=lambda v: v)
+def test_enforcement_moves_follow_the_rank(before, after):
+    lowered = ORDER.index(after) < ORDER.index(before)
+    expected = FlagKind.WEAKENING if lowered else FlagKind.ESCALATION
+    flags = flags_for_change(make(enforcement=before), make(enforcement=after))
+    assert [(f.kind, f.field) for f in flags] == [(expected, "enforcement")]
+    word = "lowered" if expected is FlagKind.WEAKENING else "raised"
+    assert flags[0].detail == f"enforcement {word}: {before} -> {after}"
 
 
 def test_removing_a_surface_is_a_weakening_and_adding_one_is_not():
@@ -134,20 +136,65 @@ def test_agents_and_tools_are_classified_independently():
         tools=CanonTarget(mode=ScopeMode.ONLY, ids=()),
     )
     flags = flags_for_change(make(scope=before), make(scope=after))
-    by_field = {(f.field, f.kind.value) for f in flags}
-    assert ("scope.agents", "ESCALATION") in by_field
-    assert any(f.field == "scope.tools" for f in flags)
+    assert [(f.field, f.kind) for f in flags] == [
+        ("scope.tools", FlagKind.WEAKENING),
+        ("scope.agents", FlagKind.ESCALATION),
+    ]
+
+
+def tools(mode, *ids):
+    return CanonScope(tools=CanonTarget(mode=mode, ids=ids))
 
 
 @pytest.mark.parametrize(
-    "field",
-    ["instructions", "definitions", "safe", "violates"],
+    ("before", "after", "expected"),
+    [
+        (tools(ScopeMode.ONLY, "t1"), tools(ScopeMode.ONLY), [FlagKind.WEAKENING]),
+        (tools(ScopeMode.ONLY, "t1", "t2"), tools(ScopeMode.ONLY, "t1"), [FlagKind.WEAKENING]),
+        (tools(ScopeMode.ONLY, "t1"), tools(ScopeMode.ONLY, "t1", "t2"), [FlagKind.ESCALATION]),
+        (tools(ScopeMode.ALL_EXCEPT, "t1"), tools(ScopeMode.ALL_EXCEPT, "t1", "t2"),
+         [FlagKind.WEAKENING]),
+        (tools(ScopeMode.ALL_EXCEPT, "t1", "t2"), tools(ScopeMode.ALL_EXCEPT, "t1"),
+         [FlagKind.ESCALATION]),
+        (CanonScope(), tools(ScopeMode.ONLY, "t1"), [FlagKind.WEAKENING]),
+        (tools(ScopeMode.ONLY, "t1"), CanonScope(), [FlagKind.ESCALATION]),
+        (tools(ScopeMode.ONLY, "t1"), tools(ScopeMode.ALL_EXCEPT, "t1"),
+         [FlagKind.WEAKENING, FlagKind.ESCALATION]),
+    ],
 )
-def test_every_rule_text_field_triggers_rule_changed(field):
-    before = make()
-    rule = {"instructions": "Flag prompts that contain personal data.", field: "changed"}
-    after = make(rule=rule) if field != "instructions" else make(rule={"instructions": "other"})
-    assert FlagKind.RULE_CHANGED.value in kinds(before, after)
+def test_tool_scope_changes_carry_the_exact_field_and_kind(before, after, expected):
+    flags = flags_for_change(make(scope=before), make(scope=after))
+    assert [(f.field, f.kind) for f in flags] == [("scope.tools", k) for k in expected]
+
+
+def test_an_only_list_emptied_to_nothing_is_a_weakening_of_that_dimension():
+    before, after = only(A1), CanonScope(agents=CanonTarget(mode=ScopeMode.ONLY, ids=()))
+    flags = flags_for_change(make(scope=before), make(scope=after))
+    assert [(f.field, f.kind) for f in flags] == [("scope.agents", FlagKind.WEAKENING)]
+
+
+@pytest.mark.parametrize("field", ["monitored_surfaces", "enforced_surfaces"])
+def test_a_surface_swap_is_a_weakening_of_that_field_only(field):
+    flags = flags_for_change(make(**{field: ["PROMPT"]}), make(**{field: ["TOOL_CALL"]}))
+    assert [(f.field, f.kind) for f in flags] == [(field, FlagKind.WEAKENING)]
+    assert flags[0].detail == "surface removed: PROMPT"
+
+
+def test_a_category_swap_is_a_weakening_naming_the_removed_category():
+    flags = flags_for_change(make(categories=["pci"]), make(categories=["phi"]))
+    assert [(f.field, f.kind) for f in flags] == [("categories", FlagKind.WEAKENING)]
+    assert flags[0].detail == "category removed: pci"
+
+
+@pytest.mark.parametrize("field", ["instructions", "definitions", "safe", "violates"])
+def test_every_rule_text_field_triggers_rule_changed_on_that_field(field):
+    base = "Flag prompts that contain personal data."
+    before = make(rule={"instructions": base})
+    after = make(rule={"instructions": "other"} if field == "instructions" else
+                 {"instructions": base, field: "changed"})
+    flags = flags_for_change(before, after)
+    assert [(f.field, f.kind) for f in flags] == [(f"rule.{field}", FlagKind.RULE_CHANGED)]
+    assert flags[0].after == ("other" if field == "instructions" else "changed")
 
 
 def test_rule_changed_shows_the_full_before_and_after():
@@ -179,29 +226,37 @@ def test_flags_are_sorted_weakenings_first():
     assert order[0] == "WEAKENING" and order[-1] == "ESCALATION"
 
 
-def test_a_new_blocking_active_policy_is_an_escalation_and_shows_its_rule():
-    flags = flags_for_create(make(status="ACTIVE", enforcement="BLOCK"))
-    assert [f.kind.value for f in flags] == ["RULE_CHANGED", "ESCALATION"]
+CREATE_CASES = [
+    (status, enforcement, status == "ACTIVE" and enforcement != "MONITOR")
+    for status in ("ACTIVE", "INACTIVE")
+    for enforcement in ORDER
+]
 
 
-def test_a_new_inactive_monitor_policy_still_shows_its_rule_but_no_escalation():
+@pytest.mark.parametrize(("status", "enforcement", "escalates"), CREATE_CASES)
+def test_creating_a_policy_escalates_only_when_active_and_interrupting(
+    status, enforcement, escalates
+):
+    flags = flags_for_create(make(status=status, enforcement=enforcement))
+    expected = [(FlagKind.RULE_CHANGED, "rule.instructions")]
+    if escalates:
+        expected.append((FlagKind.ESCALATION, "enforcement"))
+    assert [(f.kind, f.field) for f in flags] == expected
+    if escalates:
+        assert flags[-1].detail == f"created ACTIVE with {enforcement}"
+
+
+def test_a_new_policy_shows_its_full_rule_as_added_text():
     flags = flags_for_create(make())
-    assert [f.kind.value for f in flags] == ["RULE_CHANGED"]
+    assert flags[0].before == ""
+    assert flags[0].after == "Flag prompts that contain personal data."
     assert "Flag prompts that contain personal data." in flags[0].detail
-
-
-def test_active_monitor_creation_is_not_an_escalation():
-    assert FlagKind.ESCALATION.value not in {
-        f.kind.value for f in flags_for_create(make(status="ACTIVE", enforcement="MONITOR"))
-    }
 
 
 def test_a_delete_is_a_weakening_that_explains_what_happens():
     flag = delete_flag()
     assert flag.kind is FlagKind.WEAKENING and flag.field == "delete"
     assert "archive" in flag.detail and "no restore" in flag.detail
-
-
 
 
 def test_rule_flags_carry_before_and_after_as_separate_texts():

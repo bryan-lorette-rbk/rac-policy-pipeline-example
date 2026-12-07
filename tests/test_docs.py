@@ -105,3 +105,29 @@ def test_every_documented_command_is_in_the_cli_help():
     assert result.exit_code == 0
     for command in COMMANDS:
         assert command in result.output
+
+
+def _security_guide():
+    return " ".join((ROOT / "docs" / "security-setup.md").read_text().split())
+
+
+def test_the_security_guide_does_not_promise_recovery_before_the_app_token_exists():
+    text = _security_guide()
+    assert "recovers on the next successful run" not in text
+    assert "every push" in text and "rejected" in text
+    assert "do not rely on the apply workflows" in text
+
+
+def test_the_security_guide_names_the_settings_the_spec_controls_depend_on():
+    text = _security_guide()
+    assert "Prevent self-review" in text
+    assert "Send secrets to workflows from fork pull requests" in text
+    assert "GITHUB_TOKEN" in text and "bypass" in text
+    assert "not verified" in text or "unverified" in text
+
+
+def test_the_security_guide_covers_switching_plan_and_minting_the_app_token():
+    text = _security_guide()
+    assert "test_plan_skips_pull_requests_from_forks" in text
+    assert "commit step" in text and "persist-credentials" in text
+    assert "manage the App" in text

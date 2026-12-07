@@ -150,6 +150,22 @@ def flags_for_create(policy: CanonPolicy) -> list[Flag]:
     return _sorted(flags)
 
 
+def flags_for_recreate(baseline: CanonPolicy, policy: CanonPolicy) -> list[Flag]:
+    """A recreate has no live policy, so the baseline is compared to the file.
+
+    The tenant has nothing right now, so the create-time ESCALATION for a new ACTIVE
+    blocking or asking policy is kept too, unless the comparison already flags that field.
+    """
+    flags = flags_for_change(baseline, policy)
+    seen = {(f.kind, f.field) for f in flags}
+    flags += [
+        f
+        for f in flags_for_create(policy)
+        if f.kind is FlagKind.ESCALATION and (f.kind, f.field) not in seen
+    ]
+    return _sorted(flags)
+
+
 def delete_flag() -> Flag:
     detail = (
         "delete archives the policy and dismisses its open alerts; "

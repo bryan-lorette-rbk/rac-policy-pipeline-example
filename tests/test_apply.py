@@ -405,3 +405,26 @@ def test_a_recreate_saved_before_an_error_with_failed_recovery_is_adopted_not_du
     fake.create_policies = real_create
     fake.list_policies = real_list
     assert_adopted_after_a_lost_recreate(fake, second, old_id)
+
+
+def test_an_update_with_an_empty_payload_never_advances_the_baseline(monkeypatch):
+    # The planner says the file differs from live, so an empty payload means update_input
+    # and the planner disagree. Recording baseline=want would hide a change never written.
+    import racpolicy.apply as apply_module
+    from racpolicy.errors import PipelineError
+
+    fake = FakeTenant()
+    first, _ = run(fake, {"no-pii": {}})
+    monkeypatch.setattr(apply_module, "update_input", lambda *args: None)
+    saved = []
+    with pytest.raises(PipelineError, match="no-pii: the plan says it differs"):
+        live = [live_from_api(node) for node in fake.list_policies()]
+        snapshot = merge_capture(first.snapshot, live, NO_NAMES, TENANT, NOW)
+        plan = build_plan(canon_map({"no-pii": {"severity": "LOW"}}), live, snapshot)
+        apply_plan(
+            fake, plan, snapshot, first.snapshot, NO_NAMES,
+            allow_delete=False, overwrite_drift=False, save=saved.append, now=lambda: NOW,
+        )
+    assert fake.update_batches == []
+    for written in saved:
+        assert written.managed()["no-pii"].baseline.severity.value == "HIGH"

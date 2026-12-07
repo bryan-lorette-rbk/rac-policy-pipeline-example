@@ -348,3 +348,47 @@ def test_a_deeply_nested_graphql_reply_is_an_api_error():
 def test_a_deeply_nested_token_reply_is_an_api_error():
     with pytest.raises(ApiError):
         make(TokenServer(httpx.Response(200, content=DEEP))).execute("query { a }")
+
+
+# M2: server fields that drive identity or recorded state are validated, not coerced.
+@pytest.mark.parametrize("flag", ["false", "true", "yes", 1, 0, None, "", []], ids=repr)
+def test_a_non_boolean_is_successful_is_an_api_error(flag):
+    bad = {**result(0), "isSuccessful": flag}
+    server = Server(mutation_reply("createAgentCloudPolicies", [bad]))
+    with pytest.raises(ApiError, match="unexpected response shape for createAgentCloudPolicies"):
+        make(server).create_policies([{"name": "x"}])
+
+
+def test_a_missing_is_successful_is_an_api_error():
+    bad = {k: v for k, v in result(0).items() if k != "isSuccessful"}
+    server = Server(mutation_reply("deleteAgentCloudPolicies", [bad]))
+    with pytest.raises(ApiError, match="unexpected response shape"):
+        make(server).delete_policies(["p"])
+
+
+@pytest.mark.parametrize(
+    "token",
+    ["   ", "\t", "abc\ndef", "abc\r\n::add-mask::x", "abc def", "abc\x00", "abc\x7f", "a b"],
+    ids=repr,
+)
+def test_an_access_token_with_whitespace_or_control_characters_is_rejected(token, capsys):
+    with pytest.raises(ApiError, match="no access_token") as error:
+        make(TokenServer(token)).execute("query { a }")
+    out = capsys.readouterr()
+    assert "::add-mask::" not in out.out + out.err
+    assert token not in str(error.value)
+
+
+@pytest.mark.parametrize("bad_id", [None, 5, ""], ids=repr)
+def test_list_policies_rejects_a_bad_id_instead_of_keying_it(bad_id):
+    # Two policies with a null id must not collapse into one before validation.
+    server = Server(page([{"id": bad_id}, {"id": bad_id}]))
+    with pytest.raises(ApiError, match="unexpected response shape for agentCloudPolicies"):
+        make(server).list_policies()
+
+
+@pytest.mark.parametrize("bad_id", [None, 5, ""], ids=repr)
+def test_a_lookup_rejects_a_bad_id(bad_id):
+    server = Server(lookup_page("agentCloudAgents", [{"id": bad_id}]))
+    with pytest.raises(ApiError, match="unexpected response shape for agentCloudAgents"):
+        make(server).find_agents_by_name(["a"])
