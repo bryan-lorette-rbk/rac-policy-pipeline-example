@@ -131,3 +131,27 @@ def test_the_security_guide_covers_switching_plan_and_minting_the_app_token():
     assert "test_plan_skips_pull_requests_from_forks" in text
     assert "commit step" in text and "persist-credentials" in text
     assert "manage the App" in text
+
+
+def test_the_template_shows_every_rule_section_and_both_example_classes():
+    data = read_mapping(ROOT / "templates" / "policy.yaml", POLICY_MAX_BYTES)
+    policy = DesiredPolicy.model_validate(data)
+    rule = policy.rule
+    assert rule.definitions and rule.safe and rule.violates
+    assert {example.classification.value for example in rule.examples} == {"SAFE", "VIOLATES"}
+    assert len(rule.examples) <= 20
+
+
+def test_the_template_warns_about_ui_generated_text_left_in_place():
+    text = (ROOT / "templates" / "policy.yaml").read_text()
+    assert "[USER: Confirm scope" in text and "before you deploy" in text
+
+
+def test_no_sample_or_template_ships_unresolved_ui_markers():
+    # The UI's generated text can contain "[USER: ...]" questions. A policy file that
+    # still carries one applies an unreviewed guess to the tenant.
+    marker = re.compile(r"\[USER:[^\]]*\]")
+    samples = sorted((ROOT / "policies").glob("*/policy.yaml"))
+    for path in [ROOT / "templates" / "policy.yaml", *samples]:
+        rule = read_mapping(path, POLICY_MAX_BYTES)["rule"]
+        assert not marker.search(repr(rule)), f"{path.parent.name} has an unresolved [USER: ...]"
