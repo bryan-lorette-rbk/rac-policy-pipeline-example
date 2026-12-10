@@ -1,4 +1,4 @@
-"""Turn a plan into text a reviewer can read. Weakenings come first."""
+"""Turn a plan into text a reviewer can read. Reduced protection comes first."""
 
 from collections import Counter
 from collections.abc import Mapping
@@ -17,7 +17,9 @@ _NOUN = {
     Action.REFRESH: "baselines to refresh",
 }
 _FLAG_TITLES = {
-    FlagKind.WEAKENING: "WEAKENING: applying this would lower protection in the tenant",
+    FlagKind.PROTECTION_REDUCED: (
+        "PROTECTION REDUCED: applying this would lower enforcement or coverage in the tenant"
+    ),
     FlagKind.RULE_CHANGED: "RULE CHANGED: read the rule text (- removed, + added)",
     FlagKind.ESCALATION: "ESCALATION: applying this could block or interrupt agents",
 }
@@ -93,7 +95,7 @@ def diff_lines(
 
 
 def _flag_lines(items: list[PlanItem]) -> list[str]:
-    """One line per flag, grouped with weakenings first. Rule text is shown in full below it."""
+    """One line per flag, reduced protection first. Rule text is shown in full below it."""
     lines: list[str] = []
     for kind in FlagKind:
         flagged = [(item.key, flag) for item in items for flag in item.flags if flag.kind is kind]
@@ -105,7 +107,7 @@ def _flag_lines(items: list[PlanItem]) -> list[str]:
                 lines.append(f"  {key} {flag.field}")
                 lines += _rule_block(flag.before or "", flag.after or "")
             else:
-                lines.append(f"  {kind.value} {key} {flag.field}: {flag.detail}")
+                lines.append(f"  {kind.value.replace('_', ' ')} {key} {flag.field}: {flag.detail}")
         lines.append("")
     return lines
 

@@ -50,9 +50,10 @@ def test_the_enforcement_rank_orders_the_four_types():
     assert ranks == [0, 1, 2, 3]
 
 
-def test_turning_a_policy_off_is_a_weakening():
-    assert fields(make(status="ACTIVE"), make(status="INACTIVE"), FlagKind.WEAKENING) == ["status"]
-    assert kinds(make(status="ACTIVE"), make(status="INACTIVE")) == ["WEAKENING"]
+def test_turning_a_policy_off_reduces_protection():
+    turned_off = fields(make(status="ACTIVE"), make(status="INACTIVE"), FlagKind.PROTECTION_REDUCED)
+    assert turned_off == ["status"]
+    assert kinds(make(status="ACTIVE"), make(status="INACTIVE")) == ["PROTECTION_REDUCED"]
 
 
 def test_turning_a_policy_on_is_an_escalation():
@@ -70,41 +71,42 @@ def test_all_twelve_ordered_enforcement_pairs_are_covered():
 @pytest.mark.parametrize(("before", "after"), PAIRS, ids=lambda v: v)
 def test_enforcement_moves_follow_the_rank(before, after):
     lowered = ORDER.index(after) < ORDER.index(before)
-    expected = FlagKind.WEAKENING if lowered else FlagKind.ESCALATION
+    expected = FlagKind.PROTECTION_REDUCED if lowered else FlagKind.ESCALATION
     flags = flags_for_change(make(enforcement=before), make(enforcement=after))
     assert [(f.kind, f.field) for f in flags] == [(expected, "enforcement")]
-    word = "lowered" if expected is FlagKind.WEAKENING else "raised"
+    word = "lowered" if expected is FlagKind.PROTECTION_REDUCED else "raised"
     assert flags[0].detail == f"enforcement {word}: {before} -> {after}"
 
 
-def test_removing_a_surface_is_a_weakening_and_adding_one_is_not():
+def test_removing_a_surface_reduces_protection_and_adding_one_does_not():
     both = make(monitored_surfaces=["PROMPT", "TOOL_CALL"])
     one = make(monitored_surfaces=["PROMPT"])
-    assert fields(both, one, FlagKind.WEAKENING) == ["monitored_surfaces"]
+    assert fields(both, one, FlagKind.PROTECTION_REDUCED) == ["monitored_surfaces"]
     assert flags_for_change(one, both) == []
     enforced = make(enforced_surfaces=["PROMPT", "TOOL_CALL"])
-    assert fields(enforced, make(), FlagKind.WEAKENING) == ["enforced_surfaces"]
+    assert fields(enforced, make(), FlagKind.PROTECTION_REDUCED) == ["enforced_surfaces"]
 
 
-def test_lowering_severity_is_a_weakening_and_raising_it_is_not():
-    assert fields(make(severity="HIGH"), make(severity="LOW"), FlagKind.WEAKENING) == ["severity"]
+def test_lowering_severity_reduces_protection_and_raising_it_does_not():
+    lowered = fields(make(severity="HIGH"), make(severity="LOW"), FlagKind.PROTECTION_REDUCED)
+    assert lowered == ["severity"]
     assert flags_for_change(make(severity="LOW"), make(severity="HIGH")) == []
 
 
-def test_removing_a_category_is_a_weakening_and_adding_one_is_not():
-    assert fields(make(categories=["pci"]), make(), FlagKind.WEAKENING) == ["categories"]
+def test_removing_a_category_reduces_protection_and_adding_one_does_not():
+    assert fields(make(categories=["pci"]), make(), FlagKind.PROTECTION_REDUCED) == ["categories"]
     assert flags_for_change(make(), make(categories=["pci"])) == []
 
 
 @pytest.mark.parametrize(
     ("before", "after", "expected"),
     [
-        (only(A1, A2), only(A1), "WEAKENING"),
+        (only(A1, A2), only(A1), "PROTECTION_REDUCED"),
         (only(A1), only(A1, A2), "ESCALATION"),
-        (all_except(A1), all_except(A1, A2), "WEAKENING"),
+        (all_except(A1), all_except(A1, A2), "PROTECTION_REDUCED"),
         (all_except(A1, A2), all_except(A1), "ESCALATION"),
-        (CanonScope(), only(A1), "WEAKENING"),
-        (CanonScope(), all_except(A1), "WEAKENING"),
+        (CanonScope(), only(A1), "PROTECTION_REDUCED"),
+        (CanonScope(), all_except(A1), "PROTECTION_REDUCED"),
         (only(A1), CanonScope(), "ESCALATION"),
         (all_except(A1), CanonScope(), "ESCALATION"),
     ],
@@ -123,7 +125,7 @@ def test_scope_narrowing_and_widening(before, after, expected):
     ],
 )
 def test_an_unclassifiable_scope_change_carries_both_flags(before, after):
-    assert kinds(make(scope=before), make(scope=after)) == ["ESCALATION", "WEAKENING"]
+    assert kinds(make(scope=before), make(scope=after)) == ["ESCALATION", "PROTECTION_REDUCED"]
 
 
 def test_agents_and_tools_are_classified_independently():
@@ -137,7 +139,7 @@ def test_agents_and_tools_are_classified_independently():
     )
     flags = flags_for_change(make(scope=before), make(scope=after))
     assert [(f.field, f.kind) for f in flags] == [
-        ("scope.tools", FlagKind.WEAKENING),
+        ("scope.tools", FlagKind.PROTECTION_REDUCED),
         ("scope.agents", FlagKind.ESCALATION),
     ]
 
@@ -149,17 +151,21 @@ def tools(mode, *ids):
 @pytest.mark.parametrize(
     ("before", "after", "expected"),
     [
-        (tools(ScopeMode.ONLY, "t1"), tools(ScopeMode.ONLY), [FlagKind.WEAKENING]),
-        (tools(ScopeMode.ONLY, "t1", "t2"), tools(ScopeMode.ONLY, "t1"), [FlagKind.WEAKENING]),
+        (tools(ScopeMode.ONLY, "t1"), tools(ScopeMode.ONLY), [FlagKind.PROTECTION_REDUCED]),
+        (
+            tools(ScopeMode.ONLY, "t1", "t2"),
+            tools(ScopeMode.ONLY, "t1"),
+            [FlagKind.PROTECTION_REDUCED],
+        ),
         (tools(ScopeMode.ONLY, "t1"), tools(ScopeMode.ONLY, "t1", "t2"), [FlagKind.ESCALATION]),
         (tools(ScopeMode.ALL_EXCEPT, "t1"), tools(ScopeMode.ALL_EXCEPT, "t1", "t2"),
-         [FlagKind.WEAKENING]),
+         [FlagKind.PROTECTION_REDUCED]),
         (tools(ScopeMode.ALL_EXCEPT, "t1", "t2"), tools(ScopeMode.ALL_EXCEPT, "t1"),
          [FlagKind.ESCALATION]),
-        (CanonScope(), tools(ScopeMode.ONLY, "t1"), [FlagKind.WEAKENING]),
+        (CanonScope(), tools(ScopeMode.ONLY, "t1"), [FlagKind.PROTECTION_REDUCED]),
         (tools(ScopeMode.ONLY, "t1"), CanonScope(), [FlagKind.ESCALATION]),
         (tools(ScopeMode.ONLY, "t1"), tools(ScopeMode.ALL_EXCEPT, "t1"),
-         [FlagKind.WEAKENING, FlagKind.ESCALATION]),
+         [FlagKind.PROTECTION_REDUCED, FlagKind.ESCALATION]),
     ],
 )
 def test_tool_scope_changes_carry_the_exact_field_and_kind(before, after, expected):
@@ -167,22 +173,22 @@ def test_tool_scope_changes_carry_the_exact_field_and_kind(before, after, expect
     assert [(f.field, f.kind) for f in flags] == [("scope.tools", k) for k in expected]
 
 
-def test_an_only_list_emptied_to_nothing_is_a_weakening_of_that_dimension():
+def test_an_only_list_emptied_to_nothing_reduces_protection_for_that_dimension():
     before, after = only(A1), CanonScope(agents=CanonTarget(mode=ScopeMode.ONLY, ids=()))
     flags = flags_for_change(make(scope=before), make(scope=after))
-    assert [(f.field, f.kind) for f in flags] == [("scope.agents", FlagKind.WEAKENING)]
+    assert [(f.field, f.kind) for f in flags] == [("scope.agents", FlagKind.PROTECTION_REDUCED)]
 
 
 @pytest.mark.parametrize("field", ["monitored_surfaces", "enforced_surfaces"])
-def test_a_surface_swap_is_a_weakening_of_that_field_only(field):
+def test_a_surface_swap_reduces_protection_for_that_field_only(field):
     flags = flags_for_change(make(**{field: ["PROMPT"]}), make(**{field: ["TOOL_CALL"]}))
-    assert [(f.field, f.kind) for f in flags] == [(field, FlagKind.WEAKENING)]
+    assert [(f.field, f.kind) for f in flags] == [(field, FlagKind.PROTECTION_REDUCED)]
     assert flags[0].detail == "surface removed: PROMPT"
 
 
-def test_a_category_swap_is_a_weakening_naming_the_removed_category():
+def test_a_category_swap_reduces_protection_naming_the_removed_category():
     flags = flags_for_change(make(categories=["pci"]), make(categories=["phi"]))
-    assert [(f.field, f.kind) for f in flags] == [("categories", FlagKind.WEAKENING)]
+    assert [(f.field, f.kind) for f in flags] == [("categories", FlagKind.PROTECTION_REDUCED)]
     assert flags[0].detail == "category removed: pci"
 
 
@@ -218,12 +224,12 @@ def test_a_gutted_rule_is_flagged_even_though_no_enum_changed():
     assert kinds(before, after) == ["RULE_CHANGED"]
 
 
-def test_flags_are_sorted_weakenings_first():
+def test_flags_are_sorted_reduced_protection_first():
     before = make(status="INACTIVE", enforcement="BLOCK", rule={"instructions": "a"})
     after = make(status="ACTIVE", enforcement="MONITOR", rule={"instructions": "b"})
     order = [f.kind.value for f in flags_for_change(before, after)]
-    assert order == sorted(order, key=["WEAKENING", "RULE_CHANGED", "ESCALATION"].index)
-    assert order[0] == "WEAKENING" and order[-1] == "ESCALATION"
+    assert order == sorted(order, key=["PROTECTION_REDUCED", "RULE_CHANGED", "ESCALATION"].index)
+    assert order[0] == "PROTECTION_REDUCED" and order[-1] == "ESCALATION"
 
 
 CREATE_CASES = [
@@ -253,9 +259,9 @@ def test_a_new_policy_shows_its_full_rule_as_added_text():
     assert "Flag prompts that contain personal data." in flags[0].detail
 
 
-def test_a_delete_is_a_weakening_that_explains_what_happens():
+def test_a_delete_reduces_protection_and_explains_what_happens():
     flag = delete_flag()
-    assert flag.kind is FlagKind.WEAKENING and flag.field == "delete"
+    assert flag.kind is FlagKind.PROTECTION_REDUCED and flag.field == "delete"
     assert "archive" in flag.detail and "no restore" in flag.detail
 
 

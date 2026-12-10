@@ -106,7 +106,7 @@ def test_a_repo_change_is_an_update_labelled_repo_change():
     assert item.action is Action.UPDATE and item.origin is Origin.REPO_CHANGE
     assert not item.needs_overwrite
     assert item.policy_id == ID1
-    assert FlagKind.WEAKENING in {f.kind for f in item.flags}
+    assert FlagKind.PROTECTION_REDUCED in {f.kind for f in item.flags}
 
 
 def test_tenant_drift_when_the_file_still_equals_the_baseline():
@@ -115,7 +115,7 @@ def test_tenant_drift_when_the_file_still_equals_the_baseline():
     item = only_item(plan)
     assert item.action is Action.UPDATE and item.origin is Origin.TENANT_DRIFT
     assert item.needs_overwrite
-    assert FlagKind.WEAKENING in {f.kind for f in item.flags}
+    assert FlagKind.PROTECTION_REDUCED in {f.kind for f in item.flags}
 
 
 def test_both_changed_when_the_file_and_the_tenant_each_moved():
@@ -286,13 +286,13 @@ def _recreate(file_policy, **baseline):
     return item
 
 
-def test_a_recreate_that_weakens_the_baseline_carries_weakening_flags():
+def test_a_recreate_that_reduces_protection_carries_those_flags():
     item = _recreate(want(status="INACTIVE", enforcement="MONITOR", severity="LOW"), **STRONG)
     pairs = [(f.kind, f.field) for f in item.flags]
     assert pairs == [
-        (FlagKind.WEAKENING, "enforcement"),
-        (FlagKind.WEAKENING, "severity"),
-        (FlagKind.WEAKENING, "status"),
+        (FlagKind.PROTECTION_REDUCED, "enforcement"),
+        (FlagKind.PROTECTION_REDUCED, "severity"),
+        (FlagKind.PROTECTION_REDUCED, "status"),
     ]
 
 

@@ -1,8 +1,9 @@
 """Flags that make sure a person reads the changes that matter.
 
-Flags are printed in the plan and never change an exit code. WEAKENING lowers
-protection, which fails quietly. RULE CHANGED is any edit to rule text, which no
-enum comparison can judge. ESCALATION can block or interrupt agents.
+Flags are printed in the plan and never change an exit code. PROTECTION REDUCED marks a
+change that lowers enforcement or coverage, which fails quietly. It says nothing about
+whether the rule text is good. RULE CHANGED is any edit to rule text, which no enum
+comparison can judge. ESCALATION can block or interrupt agents.
 """
 
 from dataclasses import dataclass
@@ -18,11 +19,11 @@ ENFORCEMENT_RANK = {
     Enforcement.BLOCK: 3,
 }
 _SEVERITY_RANK = {Severity.LOW: 0, Severity.MEDIUM: 1, Severity.HIGH: 2, Severity.CRITICAL: 3}
-_KIND_ORDER = ["WEAKENING", "RULE_CHANGED", "ESCALATION"]
+_KIND_ORDER = ["PROTECTION_REDUCED", "RULE_CHANGED", "ESCALATION"]
 
 
 class FlagKind(StrEnum):
-    WEAKENING = "WEAKENING"
+    PROTECTION_REDUCED = "PROTECTION_REDUCED"
     RULE_CHANGED = "RULE_CHANGED"
     ESCALATION = "ESCALATION"
 
@@ -58,24 +59,24 @@ def _scope_flags(label: str, before: CanonTarget | None, after: CanonTarget | No
     field = f"scope.{label}"
     moved = f"{_describe(before)} -> {_describe(after)}"
 
-    def weaken(word: str = "narrowed") -> Flag:
-        return Flag(FlagKind.WEAKENING, field, f"{label} scope {word}: {moved}")
+    def reduce(word: str = "narrowed") -> Flag:
+        return Flag(FlagKind.PROTECTION_REDUCED, field, f"{label} scope {word}: {moved}")
 
     def widen(word: str = "widened") -> Flag:
         return Flag(FlagKind.ESCALATION, field, f"{label} scope {word}: {moved}")
 
     if before is None:
-        return [weaken()]
+        return [reduce()]
     if after is None:
         return [widen()]
     if before.mode is not after.mode:
-        return [weaken("changed"), widen("changed")]
+        return [reduce("changed"), widen("changed")]
     old, new = set(before.ids), set(after.ids)
     if new < old:
-        return [widen()] if before.mode is ScopeMode.ALL_EXCEPT else [weaken()]
+        return [widen()] if before.mode is ScopeMode.ALL_EXCEPT else [reduce()]
     if new > old:
-        return [weaken()] if before.mode is ScopeMode.ALL_EXCEPT else [widen()]
-    return [weaken("changed"), widen("changed")]
+        return [reduce()] if before.mode is ScopeMode.ALL_EXCEPT else [widen()]
+    return [reduce("changed"), widen("changed")]
 
 
 def _rule_text(rule: CanonRule | None) -> dict[str, str]:
@@ -114,27 +115,29 @@ def flags_for_change(before: CanonPolicy, after: CanonPolicy) -> list[Flag]:
     flags: list[Flag] = []
     if before.status != after.status:
         if after.status is Status.INACTIVE:
-            flags.append(Flag(FlagKind.WEAKENING, "status", "turned off: ACTIVE -> INACTIVE"))
+            detail = "turned off: ACTIVE -> INACTIVE"
+            flags.append(Flag(FlagKind.PROTECTION_REDUCED, "status", detail))
         else:
             flags.append(Flag(FlagKind.ESCALATION, "status", "turned on: INACTIVE -> ACTIVE"))
     if before.enforcement != after.enforcement:
         moved = f"{before.enforcement.value} -> {after.enforcement.value}"
         if ENFORCEMENT_RANK[after.enforcement] < ENFORCEMENT_RANK[before.enforcement]:
-            flags.append(Flag(FlagKind.WEAKENING, "enforcement", f"enforcement lowered: {moved}"))
+            detail = f"enforcement lowered: {moved}"
+            flags.append(Flag(FlagKind.PROTECTION_REDUCED, "enforcement", detail))
         else:
             flags.append(Flag(FlagKind.ESCALATION, "enforcement", f"enforcement raised: {moved}"))
     for field in ("monitored_surfaces", "enforced_surfaces"):
         removed = set(getattr(before, field)) - set(getattr(after, field))
         if removed:
             names = ", ".join(sorted(s.value for s in removed))
-            flags.append(Flag(FlagKind.WEAKENING, field, f"surface removed: {names}"))
+            flags.append(Flag(FlagKind.PROTECTION_REDUCED, field, f"surface removed: {names}"))
     if _SEVERITY_RANK[after.severity] < _SEVERITY_RANK[before.severity]:
         moved = f"{before.severity.value} -> {after.severity.value}"
-        flags.append(Flag(FlagKind.WEAKENING, "severity", f"severity lowered: {moved}"))
+        flags.append(Flag(FlagKind.PROTECTION_REDUCED, "severity", f"severity lowered: {moved}"))
     removed_categories = sorted(set(before.categories) - set(after.categories))
     if removed_categories:
         detail = f"category removed: {', '.join(removed_categories)}"
-        flags.append(Flag(FlagKind.WEAKENING, "categories", detail))
+        flags.append(Flag(FlagKind.PROTECTION_REDUCED, "categories", detail))
     flags += _scope_flags("agents", before.scope.agents, after.scope.agents)
     flags += _scope_flags("tools", before.scope.tools, after.scope.tools)
     flags += rule_flags(before.rule, after.rule)
@@ -171,4 +174,4 @@ def delete_flag() -> Flag:
         "delete archives the policy and dismisses its open alerts; "
         "the API reference documents no restore"
     )
-    return Flag(FlagKind.WEAKENING, "delete", detail)
+    return Flag(FlagKind.PROTECTION_REDUCED, "delete", detail)

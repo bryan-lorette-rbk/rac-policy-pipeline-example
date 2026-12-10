@@ -34,13 +34,13 @@ def test_the_summary_counts_each_action():
     assert summary_line(plan) == "2 to create, 1 unmanaged"
 
 
-def test_weakenings_print_before_everything_else():
+def test_reduced_protection_prints_before_everything_else():
     snap = managed(status="ACTIVE", enforcementType="BLOCK")
     change = want(status="INACTIVE", enforcement="MONITOR", rule={"instructions": "new"})
     live = [live_from_api(api_node(status="ACTIVE", enforcementType="BLOCK"))]
     text = render_plan(build_plan({"no-pii": change}, live, snap))
-    assert text.index("WEAKENING") < text.index("RULE CHANGED")
-    assert text.index("WEAKENING") < text.index("UPDATE no-pii")
+    assert text.index("PROTECTION REDUCED") < text.index("RULE CHANGED")
+    assert text.index("PROTECTION REDUCED") < text.index("UPDATE no-pii")
     assert "no-pii" in text.split("UPDATE no-pii")[0]
 
 
@@ -48,7 +48,7 @@ def test_every_flag_names_its_policy_and_field():
     live = [live_from_api(api_node(enforcementType="BLOCK"))]
     snap = managed(enforcementType="BLOCK")
     text = render_plan(build_plan({"no-pii": want()}, live, snap))
-    assert "WEAKENING no-pii enforcement: enforcement lowered: BLOCK -> MONITOR" in text
+    assert "PROTECTION REDUCED no-pii enforcement: enforcement lowered: BLOCK -> MONITOR" in text
 
 
 def test_flags_are_not_printed_twice():
@@ -200,18 +200,21 @@ def test_a_tenant_header_is_always_followed_by_a_deeper_line():
                 assert len(nxt) - len(nxt.lstrip()) > indent
 
 
-def test_a_recreate_that_weakens_the_baseline_prints_its_weakenings_first():
+def test_a_recreate_that_reduces_protection_prints_those_flags_first():
     snap = managed(status="ACTIVE", enforcementType="BLOCK", severity="CRITICAL")
     change = want(
         status="INACTIVE", enforcement="MONITOR", severity="LOW", rule={"instructions": "x"}
     )
     text = render_plan(build_plan({"no-pii": change}, [], snap))
-    assert "WEAKENING no-pii status: turned off: ACTIVE -> INACTIVE" in text
-    assert "WEAKENING no-pii enforcement: enforcement lowered: BLOCK -> MONITOR" in text
-    assert "WEAKENING no-pii severity: severity lowered: CRITICAL -> LOW" in text
+    assert "PROTECTION REDUCED no-pii status: turned off: ACTIVE -> INACTIVE" in text
+    assert "PROTECTION REDUCED no-pii enforcement: enforcement lowered: BLOCK -> MONITOR" in text
+    assert "PROTECTION REDUCED no-pii severity: severity lowered: CRITICAL -> LOW" in text
     assert "      - Flag prompts that contain personal data." in text
     assert "      + x" in text
-    assert text.index("WEAKENING") < text.index("RULE CHANGED") < text.index("RECREATE no-pii")
+    reduced, rule, recreate = (
+        text.index(part) for part in ("PROTECTION REDUCED", "RULE CHANGED", "RECREATE no-pii")
+    )
+    assert reduced < rule < recreate
     assert "needs --overwrite-drift" in text
 
 

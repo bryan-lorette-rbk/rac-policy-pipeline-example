@@ -55,9 +55,9 @@ Someone turns the policy on and sets it to block in the Rubrik UI. The next chec
     $ python -m racpolicy check --env dev
     Plan: 1 to update
 
-    WEAKENING: applying this would lower protection in the tenant
-      WEAKENING example-no-pii-in-prompts enforcement: enforcement lowered: BLOCK -> MONITOR
-      WEAKENING example-no-pii-in-prompts status: turned off: ACTIVE -> INACTIVE
+    PROTECTION REDUCED: applying this would lower enforcement or coverage in the tenant
+      PROTECTION REDUCED example-no-pii-in-prompts enforcement: enforcement lowered: BLOCK -> MONITOR
+      PROTECTION REDUCED example-no-pii-in-prompts status: turned off: ACTIVE -> INACTIVE
 
     UPDATE example-no-pii-in-prompts  [tenant drift]
       status: ACTIVE -> INACTIVE
@@ -70,7 +70,8 @@ Someone turns the policy on and sets it to block in the Rubrik UI. The next chec
     check failed: the repo and the tenant disagree
 
 The flags describe what applying the file would do to the tenant. Here the repo says
-inactive and monitor, the tenant says active and block, so applying would weaken it.
+inactive and monitor, the tenant says active and block, so applying would lower the
+enforcement.
 
 A normal `apply` refuses to do that:
 

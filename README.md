@@ -14,7 +14,7 @@ anything else.
 | Command | What it does | Writes? |
 |---|---|---|
 | `capture` | Records every policy in the tenant, built-ins included, in `state/<env>.snapshot.yaml`. | snapshot only |
-| `plan` | Shows what `apply` would do, with weakenings and rule edits called out. | no |
+| `plan` | Shows what `apply` would do, with reduced protection and rule edits called out. | no |
 | `apply` | Makes the tenant match the repo. | tenant and snapshot |
 | `check` | Like `plan`, but exits 1 when the repo and the tenant disagree. | no |
 
@@ -26,9 +26,10 @@ never modified or deleted.
 
 - A new policy starts **inactive and monitor-only**. Turning it on or making it block is a
   one-line change in a reviewed pull request.
-- Every plan flags `WEAKENING` (a policy turned off, enforcement lowered, scope narrowed, a
-  delete), `RULE CHANGED` (any edit to rule text, shown in full), and `ESCALATION`
-  (a policy turned on or made to block).
+- Every plan flags `PROTECTION REDUCED` (a policy turned off, enforcement or severity
+  lowered, scope narrowed, a surface or category removed, a delete), `RULE CHANGED`
+  (any edit to rule text, shown in full), and `ESCALATION` (a policy turned on or made
+  to block). These flags compare settings. They do not judge whether a rule is any good.
 - A change someone made directly in the tenant is never overwritten silently. `apply`
   skips it and exits 1 until you pass `--overwrite-drift`.
 - A removed policy file does not delete anything until you pass `--allow-delete`.

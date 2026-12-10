@@ -155,3 +155,15 @@ def test_no_sample_or_template_ships_unresolved_ui_markers():
     for path in [ROOT / "templates" / "policy.yaml", *samples]:
         rule = read_mapping(path, POLICY_MAX_BYTES)["rule"]
         assert not marker.search(repr(rule)), f"{path.parent.name} has an unresolved [USER: ...]"
+
+
+def test_user_facing_text_does_not_call_a_setting_change_a_weakening():
+    # The flag compares settings (status, enforcement, scope and so on) and never judges the
+    # rule text, so it is called PROTECTION REDUCED. The design record in docs/ keeps its own
+    # wording, so only the code and the pages a user reads are checked.
+    word = re.compile(r"weak", re.IGNORECASE)
+    pages = [ROOT / "README.md", ROOT / "docs" / "walkthrough.md"]
+    paths = [*pages, ROOT / "templates" / "policy.yaml"]
+    paths += sorted((ROOT / "src" / "racpolicy").glob("*.py"))
+    for path in paths:
+        assert not word.search(path.read_text()), f"{path.relative_to(ROOT)} still says 'weak...'"
