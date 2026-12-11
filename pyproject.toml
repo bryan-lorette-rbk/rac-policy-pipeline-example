@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "racpolicy"
+version = "0.1.0"
+description = "Manage Rubrik Agent Cloud custom policies as code"
+requires-python = ">=3.11"
+dependencies = [
+    "httpx>=0.29,<1",
+    "pydantic>=2.14,<3",
+    "typer>=0.29,<1",
+    "PyYAML>=6.0.4,<7",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=9.2,<10",
+    "ruff>=0.17,<1",
+]
+
+[project.scripts]
+racpolicy = "racpolicy.cli:app"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+markers = ["integration: talks to a real dev tenant; skipped unless credentials are set"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM"]

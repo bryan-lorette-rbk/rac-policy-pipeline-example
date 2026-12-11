@@ -1,0 +1,8 @@
+# Replace @OWNER/policy-reviewers with the real review group before the first real
+# policy lands. Pair this with branch protection that requires code-owner review
+# (docs/security-setup.md). With no valid owner here, the rule below protects nothing.
+/policies/      @OWNER/policy-reviewers
+/state/         @OWNER/policy-reviewers
+/environments/  @OWNER/policy-reviewers
+/src/           @OWNER/policy-reviewers
+/.github/       @OWNER/policy-reviewers

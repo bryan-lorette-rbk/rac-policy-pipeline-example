@@ -1,0 +1,11 @@
+# Which tenant to talk to, and which environment variables hold the credentials.
+# Never put a credential value in this file.
+#
+# The tenant host comes from the variable named by tenant_env, for example
+#   export RAC_DEV_TENANT=my-org.my.rubrik.com
+# In GitHub Actions, set it as a secret of the environment the workflow uses.
+# A `tenant:` line here is only a fallback for when that variable is not set, so a real
+# host name does not have to be committed.
+tenant_env: RAC_DEV_TENANT
+client_id_env: RAC_DEV_CLIENT_ID
+client_secret_env: RAC_DEV_CLIENT_SECRET

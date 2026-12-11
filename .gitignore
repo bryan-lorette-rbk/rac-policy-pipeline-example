@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+*.tmp
+# Raw captures hold real tenant data. Only scrubbed fixtures are committed.
+.local/
+# Local environment files hold credentials. Never commit them.
+.env
+.env.*

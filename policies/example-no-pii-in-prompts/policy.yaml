@@ -1,0 +1,15 @@
+kind: custom
+name: "Example: No PII in prompts"
+description: "Flags prompts that contain personal data."
+status: INACTIVE
+enforcement: MONITOR
+severity: HIGH
+monitored_surfaces: [PROMPT]
+enforced_surfaces: [PROMPT]
+rule:
+  instructions: "Flag any prompt that contains personal data, such as a full name together with an email address, a home address, or a government ID number."
+  safe: "A first name on its own, or a company name."
+  violates: "A full name together with a phone number or a home address."
+metadata:
+  owner: example-team
+  tags: [example, pii]
