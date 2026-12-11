@@ -247,3 +247,11 @@ def test_the_docs_say_how_to_set_the_tenant():
     guide = (ROOT / "docs" / "security-setup.md").read_text()
     assert guide.count("`TENANT`, `RAC_DEV_CLIENT_ID`, `RAC_DEV_CLIENT_SECRET`") >= 2
     assert "the same three names" in guide
+
+
+def test_the_readme_warns_that_the_snapshot_is_not_safe_to_publish():
+    readme = (ROOT / "README.md").read_text()
+    assert "The snapshot is not safe to publish" in readme
+    assert "fresh history" in readme and "advisory C" in readme
+    # The layout line must describe the variable-based tenant, not a committed host.
+    assert "tenant hostname and the names" not in readme

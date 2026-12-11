@@ -2,7 +2,7 @@
 
 Date: 2026-11-30
 Status: draft v3, awaiting review (v2 added drift handling on apply, the baseline, and the apply-force workflow. v3 adds the P0 changes from the threat model, except S3.)
-Source write-up: `initial-pass-writeup.md`
+Source write-up: the project's initial planning write-up, since removed from the repository.
 Companions: [PRD](../../prd.md) (what and why), [threat model](../../threat-model.md) (adversarial review)
 
 ## 1. Purpose and intent
