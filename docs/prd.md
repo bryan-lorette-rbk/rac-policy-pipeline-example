@@ -4,7 +4,7 @@ Date: 2026-11-30
 Status: draft v0.3 (v0.2 resolved the drift, publication, ownership, and import questions. v0.3 adds the security requirements from the threat model.)
 Owner: Rubrik. The project author owns the repo.
 Companions: [design spec](superpowers/specs/2026-11-30-rac-policy-pipeline-design.md) (the how; this document is the what and why), [threat model](threat-model.md) (adversarial review)
-Source: `initial-pass-writeup.md`
+Source: the project's initial planning write-up, since removed from the repository.
 
 Targets in section 6 are proposals. Nothing here has been baselined or measured. Facts about the Graph API were checked against the public reference on 2026-11-30. Items that could not be verified are marked as such.
 
