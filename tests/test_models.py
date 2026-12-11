@@ -127,3 +127,11 @@ def test_environment_config_lowercases_the_tenant():
 def test_invalid_environment_configs_are_rejected(overrides):
     with pytest.raises(ValidationError):
         EnvironmentConfig.model_validate({**ENV_DATA, **overrides})
+
+
+def test_tenant_env_must_be_a_variable_name():
+    data = {k: v for k, v in ENV_DATA.items() if k != "tenant"}
+    assert EnvironmentConfig.model_validate({**data, "tenant_env": "RAC_DEV_TENANT"}).tenant_env
+    for bad in ("has space", "1STARTS_WITH_DIGIT", "", "https://x.com"):
+        with pytest.raises(ValidationError):
+            EnvironmentConfig.model_validate({**data, "tenant_env": bad})

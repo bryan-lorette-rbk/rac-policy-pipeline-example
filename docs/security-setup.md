@@ -12,9 +12,9 @@ Create three environments in the repository settings.
 
 | Environment | Used by | Secrets | Deployment branches | Reviewers |
 |---|---|---|---|---|
-| `dev-read` | `plan.yml`, `check.yml` | `RAC_DEV_CLIENT_ID`, `RAC_DEV_CLIENT_SECRET` for a **read-only** service account | any (main only if the account can write; see below) | none |
-| `dev-apply` | `apply.yml` | the same two names, for the **write** service account | `main` only | none |
-| `dev-force` | `apply-force.yml` | the same two names, for the write service account | `main` only | at least one required reviewer |
+| `dev-read` | `plan.yml`, `check.yml` | `TENANT`, `RAC_DEV_CLIENT_ID`, `RAC_DEV_CLIENT_SECRET` for a **read-only** service account | any (main only if the account can write; see below) | none |
+| `dev-apply` | `apply.yml` | the same three names, for the **write** service account | `main` only | none |
+| `dev-force` | `apply-force.yml` | the same three names, for the write service account | `main` only | at least one required reviewer |
 
 For `dev-force`, also turn on **Prevent self-review** for its required reviewers.
 Without it, the person who dispatches apply-force with `allow_delete` can approve their
@@ -26,7 +26,12 @@ Why: a pull request can edit a workflow or `src/`, and `plan.yml` runs that edit
 with `dev-read`'s secrets. The write secrets are only released to runs of `main`, so a
 branch with an edited workflow cannot read them.
 
-Store `RAC_DEV_CLIENT_ID`, `RAC_DEV_CLIENT_SECRET` and any App key only as environment
+`TENANT` holds the tenant's host name, such as `my-org.my.rubrik.com`. The workflows pass it
+to the CLI as `RAC_DEV_TENANT`, which `environments/dev.yaml` names as the tenant source.
+A host name is not a credential, but keeping it out of the repository means a public copy
+never carries it.
+
+Store `TENANT`, `RAC_DEV_CLIENT_ID`, `RAC_DEV_CLIENT_SECRET` and any App key only as environment
 secrets, never as repository or organisation secrets; repository and organisation secrets
 are readable from any branch and bypass the environment rules.
 

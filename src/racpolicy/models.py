@@ -13,6 +13,7 @@ from pydantic import (
     Field,
     StringConstraints,
     field_validator,
+    model_validator,
 )
 
 KEY_PATTERN = r"[a-z0-9][a-z0-9-]*"
@@ -157,14 +158,28 @@ class DesiredPolicy(Settings):
 _ENV_VAR = r"^[A-Za-z_][A-Za-z0-9_]*$"
 
 
-class EnvironmentConfig(Strict):
-    """Which tenant to talk to and which variables hold the credentials. Never values."""
+_HOST = r"^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$"
 
-    tenant: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$")]
+
+class EnvironmentConfig(Strict):
+    """Which tenant to talk to and which variables hold the credentials. Never values.
+
+    The tenant host comes from the variable named by `tenant_env` when that variable is set.
+    A `tenant` in the file is the fallback. The loader resolves the two into `tenant`.
+    """
+
+    tenant: Annotated[str, StringConstraints(pattern=_HOST)] | None = None
+    tenant_env: Annotated[str, StringConstraints(pattern=_ENV_VAR)] | None = None
     client_id_env: Annotated[str, StringConstraints(pattern=_ENV_VAR)]
     client_secret_env: Annotated[str, StringConstraints(pattern=_ENV_VAR)]
 
     @field_validator("tenant")
     @classmethod
-    def _lowercase(cls, value: str) -> str:
-        return value.lower()
+    def _lowercase(cls, value: str | None) -> str | None:
+        return value.lower() if value is not None else None
+
+    @model_validator(mode="after")
+    def _needs_a_tenant_source(self) -> "EnvironmentConfig":
+        if self.tenant is None and self.tenant_env is None:
+            raise ValueError("set `tenant`, or `tenant_env` naming the variable that holds it")
+        return self

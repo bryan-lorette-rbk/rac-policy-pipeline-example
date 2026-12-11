@@ -38,6 +38,7 @@ jobs:
           PYTHONPATH: src
           RAC_DEV_CLIENT_ID: ${{ secrets.RAC_DEV_CLIENT_ID }}
           RAC_DEV_CLIENT_SECRET: ${{ secrets.RAC_DEV_CLIENT_SECRET }}
+          RAC_DEV_TENANT: ${{ secrets.TENANT }}
         run: python -m racpolicy apply --env dev --yes
       - name: Commit the snapshot
         if: always()

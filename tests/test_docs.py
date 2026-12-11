@@ -29,10 +29,18 @@ def test_the_samples_load_and_are_all_inactive_and_monitor_only():
         assert policy.enforcement is Enforcement.MONITOR, key
 
 
-def test_the_example_environment_holds_no_secret_values():
-    # No check on the hostname: the README tells operators to put their real tenant here.
+def test_the_example_environment_holds_no_secret_values(monkeypatch):
+    # The example names the variable that holds the tenant and carries no host of its own,
+    # so no real host name has to be committed. The test supplies a fake one.
+    monkeypatch.setenv("RAC_DEV_TENANT", "fake.my.rubrik.com")
     config = load_environment(ROOT, "dev")
+    assert config.tenant == "fake.my.rubrik.com"
     assert config.client_id_env.isupper() and config.client_secret_env.isupper()
+
+
+def test_the_example_environment_has_no_host_of_its_own():
+    data = read_mapping(ROOT / "environments" / "dev.yaml", POLICY_MAX_BYTES)
+    assert "tenant" not in data and data["tenant_env"] == "RAC_DEV_TENANT"
 
 
 @pytest.mark.parametrize("path", DOCS, ids=lambda p: str(p.relative_to(ROOT)))
@@ -229,3 +237,13 @@ def test_every_relative_link_in_the_docs_resolves():
             if "://" in target or target.startswith("mailto:"):
                 continue
             assert (page.parent / target).exists(), f"{page.name} links to missing {target}"
+
+
+def test_the_docs_say_how_to_set_the_tenant():
+    readme = (ROOT / "README.md").read_text()
+    assert "export RAC_DEV_TENANT=" in readme
+    # The quickstart must not send people to commit a host name.
+    assert "Put your tenant hostname in" not in readme
+    guide = (ROOT / "docs" / "security-setup.md").read_text()
+    assert guide.count("`TENANT`, `RAC_DEV_CLIENT_ID`, `RAC_DEV_CLIENT_SECRET`") >= 2
+    assert "the same three names" in guide

@@ -135,3 +135,63 @@ def test_empty_non_mapping_bom_and_crlf_files(tmp_path):
     (tmp_path / "policies" / "listy" / "policy.yaml").unlink()
     (tmp_path / "policies" / "listy").rmdir()
     assert load_policies(tmp_path)["windows"].name == "Windows"
+
+
+def write_env_with_variable(root, *, tenant=None, tenant_env="RAC_DEV_TENANT"):
+    lines = [
+        f"tenant_env: {tenant_env}",
+        "client_id_env: RAC_DEV_CLIENT_ID",
+        "client_secret_env: RAC_DEV_CLIENT_SECRET",
+    ]
+    if tenant is not None:
+        lines.insert(0, f"tenant: {tenant}")
+    path = root / "environments" / "dev.yaml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n")
+
+
+def test_the_tenant_comes_from_the_named_variable(tmp_path, monkeypatch):
+    write_env_with_variable(tmp_path)
+    monkeypatch.setenv("RAC_DEV_TENANT", "my-org.my.rubrik.com")
+    assert load_environment(tmp_path, "dev").tenant == "my-org.my.rubrik.com"
+
+
+def test_the_variable_wins_over_the_tenant_in_the_file(tmp_path, monkeypatch):
+    write_env_with_variable(tmp_path, tenant="example.my.rubrik.com")
+    monkeypatch.setenv("RAC_DEV_TENANT", "My-Org.My.Rubrik.Com")
+    assert load_environment(tmp_path, "dev").tenant == "my-org.my.rubrik.com"
+
+
+def test_the_file_tenant_is_the_fallback_when_the_variable_is_unset_or_blank(tmp_path, monkeypatch):
+    write_env_with_variable(tmp_path, tenant="fallback.my.rubrik.com")
+    monkeypatch.delenv("RAC_DEV_TENANT", raising=False)
+    assert load_environment(tmp_path, "dev").tenant == "fallback.my.rubrik.com"
+    monkeypatch.setenv("RAC_DEV_TENANT", "   ")
+    assert load_environment(tmp_path, "dev").tenant == "fallback.my.rubrik.com"
+
+
+def test_no_tenant_anywhere_names_the_variable_and_never_guesses_a_host(tmp_path, monkeypatch):
+    write_env_with_variable(tmp_path)
+    monkeypatch.delenv("RAC_DEV_TENANT", raising=False)
+    with pytest.raises(ConfigError, match="RAC_DEV_TENANT"):
+        load_environment(tmp_path, "dev")
+
+
+def test_a_file_with_neither_tenant_nor_variable_name_is_rejected(tmp_path):
+    path = tmp_path / "environments" / "dev.yaml"
+    path.parent.mkdir(parents=True)
+    path.write_text("client_id_env: A\nclient_secret_env: B\n")
+    with pytest.raises(ConfigError, match="tenant"):
+        load_environment(tmp_path, "dev")
+
+
+@pytest.mark.parametrize(
+    "value", ["https://x.my.rubrik.com", "x.my.rubrik.com/path", "x.my.rubrik.com:8443", "-bad.com"]
+)
+def test_a_bad_tenant_variable_is_rejected_without_echoing_a_secret_looking_value(
+    tmp_path, monkeypatch, value
+):
+    write_env_with_variable(tmp_path)
+    monkeypatch.setenv("RAC_DEV_TENANT", value)
+    with pytest.raises(ConfigError, match="RAC_DEV_TENANT"):
+        load_environment(tmp_path, "dev")

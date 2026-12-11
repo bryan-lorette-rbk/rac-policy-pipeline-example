@@ -236,3 +236,14 @@ def test_read_only_workflows_keep_the_default_checkout_ref(name):
     assert len(checkouts) == 1
     assert "ref" not in checkouts[0].get("with", {})
     assert "concurrency" not in workflow(name)
+
+
+def test_every_cli_step_gets_the_tenant_from_the_environment_secret():
+    for path in WORKFLOWS:
+        racpolicy_steps = [s for s in steps(path) if "python -m racpolicy" in s.get("run", "")]
+        assert racpolicy_steps, path.name
+        for step in racpolicy_steps:
+            env = step.get("env", {})
+            assert env.get("RAC_DEV_TENANT") == "${{ secrets.TENANT }}", path.name
+            # Only through env:, never spliced into the script text.
+            assert "TENANT" not in step["run"].replace("RAC_DEV_TENANT", ""), path.name

@@ -44,6 +44,7 @@ You need Python 3.11 or later, a dev tenant with Agent Cloud, and a service acco
 uv venv --python 3.12 .venv && source .venv/bin/activate
 uv pip install --require-hashes -r requirements-dev.lock
 export PYTHONPATH=src
+export RAC_DEV_TENANT='my-org.my.rubrik.com'
 export RAC_DEV_CLIENT_ID='client|...'
 export RAC_DEV_CLIENT_SECRET='...'
 ```
@@ -51,7 +52,8 @@ export RAC_DEV_CLIENT_SECRET='...'
 The lock files install the dependencies but not the project itself, so run the commands
 below from the repo root with `PYTHONPATH=src` set, which is also what the workflows do.
 
-1. Put your tenant hostname in `environments/dev.yaml`.
+1. Set `RAC_DEV_TENANT` to your tenant's host name, with no `https://`. `environments/dev.yaml`
+   names that variable, so your host name never has to be committed.
 2. Record what is already there: `python -m racpolicy capture --env dev`.
 3. Copy `templates/policy.yaml` to `policies/my-first-policy/policy.yaml` and edit it.
 4. See the plan: `python -m racpolicy plan --env dev`.

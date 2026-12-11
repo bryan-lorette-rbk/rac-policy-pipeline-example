@@ -1,5 +1,6 @@
 """Find and validate the hand-written files under a repo root."""
 
+import os
 import re
 from collections import defaultdict
 from pathlib import Path
@@ -62,7 +63,26 @@ def load_environment(root: Path, env: str) -> EnvironmentConfig:
         raise ConfigError(f"{path}: cannot be read ({error.strerror or error})") from None
     if not exists:
         raise ConfigError(f"environment file {path} does not exist")
-    return validate(EnvironmentConfig, read_mapping(path, ENVIRONMENT_MAX_BYTES), str(path))
+    config = validate(EnvironmentConfig, read_mapping(path, ENVIRONMENT_MAX_BYTES), str(path))
+    return _with_tenant(config, str(path))
+
+
+def _with_tenant(config: EnvironmentConfig, label: str) -> EnvironmentConfig:
+    """Resolve the tenant host: the named variable if it is set, otherwise the file's value."""
+    name = config.tenant_env
+    value = os.environ.get(name, "").strip() if name else ""
+    if value:
+        try:
+            return EnvironmentConfig.model_validate({**config.model_dump(), "tenant": value})
+        except ValidationError:
+            # The value is not echoed: say which variable and what a host looks like.
+            raise ConfigError(
+                f"{label}: ${name} must be a bare host name such as my-org.my.rubrik.com "
+                "(no https://, path or port)"
+            ) from None
+    if config.tenant is None:
+        raise ConfigError(f"{label}: set the environment variable {name}, or `tenant` in the file")
+    return config
 
 
 def _duplicate_names(policies: dict[str, DesiredPolicy]) -> list[str]:
