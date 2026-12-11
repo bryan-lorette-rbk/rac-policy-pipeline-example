@@ -167,3 +167,65 @@ def test_user_facing_text_does_not_call_a_setting_change_a_weakening():
     paths += sorted((ROOT / "src" / "racpolicy").glob("*.py"))
     for path in paths:
         assert not word.search(path.read_text()), f"{path.relative_to(ROOT)} still says 'weak...'"
+
+
+GUIDE = ROOT / "docs" / "writing-policy-rules.md"
+
+
+def test_the_rule_guide_names_every_rule_section():
+    guide = GUIDE.read_text()
+    for section in ("instructions", "definitions", "violates", "safe", "examples"):
+        assert f"### {section.capitalize()}" in guide, section
+        assert f"`{section}`" in guide, section
+
+
+def test_the_rule_guide_states_the_limits_the_loader_enforces():
+    guide = GUIDE.read_text()
+    assert "16,000 characters per text section" in guide
+    assert "at most 20 examples" in guide
+    assert "1 to 2,000 characters per example" in guide
+    # The numbers in the guide must be the numbers in the model.
+    rule = DesiredPolicy.model_json_schema()["$defs"]["Rule"]["properties"]
+    assert rule["instructions"]["maxLength"] == 16000
+    assert rule["examples"]["maxItems"] == 20
+    example = DesiredPolicy.model_json_schema()["$defs"]["Example"]["properties"]["content"]
+    assert (example["minLength"], example["maxLength"]) == (1, 2000)
+
+
+def test_the_rule_guide_example_loads_through_the_real_model():
+    import yaml
+
+    blocks = re.findall(r"```yaml\n(.*?)```", GUIDE.read_text(), re.S)
+    assert blocks, "the guide has no yaml example"
+    rule = yaml.safe_load(blocks[0])["rule"]
+    data = read_mapping(ROOT / "templates" / "policy.yaml", POLICY_MAX_BYTES)
+    data["rule"] = rule
+    policy = DesiredPolicy.model_validate(data)
+    assert policy.rule.definitions and policy.rule.violates and policy.rule.safe
+    assert {e.classification.value for e in policy.rule.examples} == {"SAFE", "VIOLATES"}
+
+
+def test_the_rule_guide_uses_the_short_classification_values():
+    guide = GUIDE.read_text()
+    assert "classification: VIOLATES" in guide and "classification: SAFE" in guide
+    # The long proto-style names are mentioned once, as an explanation, never as a value to write.
+    assert "classification: NL_POLICY" not in guide
+
+
+def test_the_rule_guide_warns_about_leftover_ui_questions():
+    guide = GUIDE.read_text()
+    assert "[USER: confirm scope]" in guide and "before you deploy" in guide
+
+
+def test_the_readme_and_template_point_at_the_rule_guide():
+    assert "docs/writing-policy-rules.md" in (ROOT / "README.md").read_text()
+    assert "docs/writing-policy-rules.md" in (ROOT / "templates" / "policy.yaml").read_text()
+
+
+def test_every_relative_link_in_the_docs_resolves():
+    link = re.compile(r"\]\(([^)#\s]+)(?:#[^)]*)?\)")
+    for page in DOCS:
+        for target in link.findall(page.read_text()):
+            if "://" in target or target.startswith("mailto:"):
+                continue
+            assert (page.parent / target).exists(), f"{page.name} links to missing {target}"

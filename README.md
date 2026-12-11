@@ -81,6 +81,7 @@ templates/policy.yaml        a starter that is inactive and monitor-only
 ## More
 
 - [docs/walkthrough.md](docs/walkthrough.md): the whole flow with real output.
+- [docs/writing-policy-rules.md](docs/writing-policy-rules.md): what each part of a rule means and how to write it well.
 - [docs/adopting-existing-policies.md](docs/adopting-existing-policies.md): bring a policy you already have under management.
 - [docs/permissions.md](docs/permissions.md): what the service account needs.
 - [docs/security-setup.md](docs/security-setup.md): GitHub settings the workflows rely on.
