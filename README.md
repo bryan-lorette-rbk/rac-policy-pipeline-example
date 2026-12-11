@@ -75,10 +75,16 @@ drift looks like.
 
 ```
 policies/<key>/policy.yaml   one hand-written file per custom policy; the folder name is the key
-environments/<env>.yaml      tenant hostname and the names of the credential variables
+environments/<env>.yaml      the names of the variables that hold the tenant host and the credentials
 state/<env>.snapshot.yaml    generated; never edit by hand
 templates/policy.yaml        a starter that is inactive and monitor-only
 ```
+
+**The snapshot is not safe to publish.** `state/<env>.snapshot.yaml` records every policy in
+the tenant, built-ins and policies made in the UI included, with their full rule text, and it
+carries the tenant host name. Keep a repository that holds a real snapshot private. To share
+this project, publish a copy with fresh history and invented data in place of the snapshot,
+as the checklist in [docs/prd.md](docs/prd.md) (advisory C) describes.
 
 ## More
 
